@@ -213,6 +213,205 @@ function hasOnlyLoneKing(chess, color) {
   return true;
 }
 
+const LVA_ATTACKER_ORDER = {
+  p: 1,
+  n: 3,
+  b: 3,
+  r: 5,
+  q: 9,
+  k: 100
+};
+
+/**
+ * Computes exact legal-move Static Exchange Evaluation (SEE) material gain
+ * for the side-to-move capturing onto `targetSq` in `chessInstance`.
+ * Uses real chess.js legal moves at every depth so pins, checks, overloaded
+ * defenders, and discovered checks are handled accurately.
+ */
+function computeSeeGainOnSquare(chessInstance, targetSq, depth = 0) {
+  if (depth > 8) return 0;
+  const legalCaps = chessInstance
+    .moves({ verbose: true })
+    .filter((m) => m.to === targetSq && (m.captured || (m.flags && m.flags.includes('e'))));
+
+  if (legalCaps.length === 0) return 0;
+
+  legalCaps.sort(
+    (a, b) => (LVA_ATTACKER_ORDER[a.piece] ?? 99) - (LVA_ATTACKER_ORDER[b.piece] ?? 99)
+  );
+
+  const lva = legalCaps[0];
+  const capturedType = lva.captured || 'p';
+  const capturedVal = PIECE_VALUES[capturedType] || 0;
+  const promoGain = lva.promotion ? (PIECE_VALUES[lva.promotion] || 0) - PIECE_VALUES.p : 0;
+  const immediateGain = capturedVal + promoGain;
+
+  const next = new Chess(chessInstance.fen());
+  const executed = next.move({
+    from: lva.from,
+    to: lva.to,
+    promotion: lva.promotion || undefined
+  });
+  if (!executed) return 0;
+  if (next.isCheckmate()) return immediateGain;
+
+  const replyGain = computeSeeGainOnSquare(next, targetSq, depth + 1);
+  return Math.max(0, immediateGain - replyGain);
+}
+
+/**
+ * Evaluates whether `move` is a genuine non-pawn material sacrifice (>= 2 points net material
+ * offered/given up compared to before the move, excluding simple promotions, defended pieces,
+ * equal trades/recaptures, and two-square equal/winning piece trades).
+ */
+export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
+  const noSac = { isTrueSacrifice: false, isRookSacrifice: false, netSacrificed: 0 };
+  if (!move || move.promotion || !move.fenBefore || !move.fenAfter) {
+    return noSac;
+  }
+
+  let chessAfter;
+  try {
+    chessAfter = new Chess(move.fenAfter);
+  } catch {
+    return noSac;
+  }
+
+  if (chessAfter.isCheckmate() || chessAfter.isDraw()) {
+    return noSac;
+  }
+
+  const moverColor = move.color;
+  const capturedVal = move.captured ? PIECE_VALUES[move.captured] || 0 : 0;
+  const bestReplyTo = bestReplyUci && bestReplyUci.length >= 4 ? bestReplyUci.slice(2, 4) : null;
+
+  // Find all squares holding a friendly non-pawn piece (N, B, R, Q) that opponent can legally capture
+  const oppCaps = chessAfter
+    .moves({ verbose: true })
+    .filter((m) => m.captured || (m.flags && m.flags.includes('e')));
+  if (oppCaps.length === 0) return noSac;
+
+  const candidateSquares = new Set();
+  for (const cap of oppCaps) {
+    const p = chessAfter.get(cap.to);
+    if (p && p.color === moverColor && (PIECE_VALUES[p.type] || 0) >= 3) {
+      candidateSquares.add(cap.to);
+    }
+  }
+  if (candidateSquares.size === 0) return noSac;
+
+  let chessBefore = null;
+  let chessPrevOppTurn = null;
+  let bestNetSacrificed = 0;
+  let sacrificedRook = false;
+
+  for (const sq of candidateSquares) {
+    const victimPiece = chessAfter.get(sq);
+    if (!victimPiece) continue;
+
+    const seeGain = computeSeeGainOnSquare(chessAfter, sq);
+    const rawNetLoss = seeGain - capturedVal;
+    if (rawNetLoss < 2) continue;
+
+    // Guard A: Ensure the piece was actively sacrificed/offered on THIS turn
+    // (moved onto sq, captured by engine best reply, or newly left en prise since mover's last turn)
+    let activelyOffered = move.to === sq || bestReplyTo === sq;
+    if (!activelyOffered) {
+      const prevOppSnap = positions && idx >= 1 ? positions[idx - 1] : null;
+      if (!prevOppSnap || !prevOppSnap.fen) {
+        activelyOffered = true;
+      } else {
+        if (!chessPrevOppTurn) {
+          try {
+            chessPrevOppTurn = new Chess(prevOppSnap.fen);
+          } catch {
+            chessPrevOppTurn = null;
+          }
+        }
+        const prevPiece = chessPrevOppTurn ? chessPrevOppTurn.get(sq) : null;
+        if (!prevPiece || prevPiece.color !== moverColor || prevPiece.type !== victimPiece.type) {
+          activelyOffered = true;
+        } else {
+          const prevSee = computeSeeGainOnSquare(chessPrevOppTurn, sq);
+          activelyOffered = prevSee < 2;
+        }
+      }
+    }
+    if (!activelyOffered) continue;
+
+    // Guard B: Exclude two-square equal piece trades or discovered-attack free-piece grabs
+    // (e.g., leaving Ra1 to Rxa1 because move just created Qxh8 winning a Rook/Queen back)
+    const sqCaps = oppCaps
+      .filter((m) => m.to === sq)
+      .sort(
+        (a, b) => (LVA_ATTACKER_ORDER[a.piece] ?? 99) - (LVA_ATTACKER_ORDER[b.piece] ?? 99)
+      );
+    let maxNewlyCreatedPieceCounter = 0;
+
+    if (sqCaps.length > 0) {
+      const simOpp = new Chess(move.fenAfter);
+      const capExec = simOpp.move({
+        from: sqCaps[0].from,
+        to: sqCaps[0].to,
+        promotion: sqCaps[0].promotion || undefined
+      });
+
+      if (capExec && !simOpp.isCheckmate()) {
+        const moverCounterCaps = simOpp
+          .moves({ verbose: true })
+          .filter(
+            (m) =>
+              m.to !== sq &&
+              (m.captured || (m.flags && m.flags.includes('e'))) &&
+              (PIECE_VALUES[m.captured || 'p'] || 0) >= 3
+          );
+
+        if (moverCounterCaps.length > 0) {
+          if (!chessBefore) {
+            try {
+              chessBefore = new Chess(move.fenBefore);
+            } catch {
+              chessBefore = null;
+            }
+          }
+          const checkedOther = new Set();
+          for (const mc of moverCounterCaps) {
+            if (checkedOther.has(mc.to)) continue;
+            checkedOther.add(mc.to);
+            const afterSee = computeSeeGainOnSquare(simOpp, mc.to);
+            if (afterSee >= 3) {
+              const beforeSee = chessBefore ? computeSeeGainOnSquare(chessBefore, mc.to) : 0;
+              const newlyCreated = Math.max(0, afterSee - beforeSee);
+              if (newlyCreated > maxNewlyCreatedPieceCounter) {
+                maxNewlyCreatedPieceCounter = newlyCreated;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const effectiveNetSac = rawNetLoss - maxNewlyCreatedPieceCounter;
+    if (effectiveNetSac >= 2) {
+      if (effectiveNetSac > bestNetSacrificed) {
+        bestNetSacrificed = effectiveNetSac;
+      }
+      if (victimPiece.type === 'r') {
+        sacrificedRook = true;
+      }
+    }
+  }
+
+  if (bestNetSacrificed >= 2) {
+    return {
+      isTrueSacrifice: true,
+      isRookSacrifice: sacrificedRook,
+      netSacrificed: bestNetSacrificed
+    };
+  }
+  return noSac;
+}
+
 function convertUciToSan(fen, uci) {
   if (!fen || !uci || uci.length < 4) return uci || '';
   try {
@@ -318,13 +517,18 @@ const state = {
   drag: {
     active: false,
     moved: false,
+    ghostVisible: false,
     isPremoveDrag: false,
+    pointerId: null,
+    pointerType: 'mouse',
     originSq: null,
     pieceCode: null, // e.g. 'wN'
     wasAlreadySelected: false,
     startX: 0,
     startY: 0,
-    hoverSq: null
+    hoverSq: null,
+    boardRect: null,
+    sqSize: 60
   },
 
   // UI tabs & Analysis state
@@ -739,7 +943,7 @@ function clearPremove(shouldRender = true) {
   state.premoveSelectedSq = null;
   state.premoveTargets = [];
   if (shouldRender && hadAny) {
-    renderBoard();
+    syncBoardInteractiveHighlights();
     renderLiveHeader();
   }
 }
@@ -769,7 +973,7 @@ function queuePremove(fromSq, toSq) {
   state.premoveSelectedSq = null;
   state.premoveTargets = [];
   audio.playPremoveQueue();
-  renderBoard();
+  syncBoardInteractiveHighlights();
   renderLiveHeader();
   return true;
 }
@@ -1186,6 +1390,7 @@ async function launchGameReview() {
       positions: state.positions,
       moves: state.moveRecords,
       uciToSanHelper: convertUciToSan,
+      sacrificeEvaluator: evaluateMoveSacrifice,
       onProgress({ current, total, percent }) {
         dom.analysisProgressFill.style.width = `${percent}%`;
         dom.analysisProgressPct.textContent = `${percent}%`;
@@ -1311,9 +1516,26 @@ function jumpToNextKeyMove() {
 
 function scrollMoveListToActive(containerEl) {
   if (!containerEl) return;
+  // Never call scrollIntoView() — update ONLY containerEl.scrollTop internally
+  // so mobile viewports never auto-scroll down to the move history table!
+  if (state.viewPly >= state.moveRecords.length) {
+    containerEl.scrollTop = containerEl.scrollHeight;
+    return;
+  }
   const activeCell = containerEl.querySelector('.move-cell.active-ply');
-  if (activeCell) {
-    activeCell.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  if (!activeCell) return;
+
+  const containerRect = containerEl.getBoundingClientRect();
+  const cellRect = activeCell.getBoundingClientRect();
+  if (containerRect.height <= 0) return;
+
+  const cellTopInScroll = cellRect.top - containerRect.top + containerEl.scrollTop;
+  const cellBottomInScroll = cellTopInScroll + cellRect.height;
+
+  if (cellTopInScroll < containerEl.scrollTop) {
+    containerEl.scrollTop = Math.max(0, cellTopInScroll - 6);
+  } else if (cellBottomInScroll > containerEl.scrollTop + containerEl.clientHeight) {
+    containerEl.scrollTop = cellBottomInScroll - containerEl.clientHeight + 6;
   }
 }
 
@@ -1333,19 +1555,135 @@ function squareFromRowCol(visualRow, visualCol) {
   return `${FILES[fileIdx]}${rankNum}`;
 }
 
-function squareFromClientPoint(clientX, clientY) {
-  const rect = dom.board.getBoundingClientRect();
+function squareCenterClientPoint(sq, rect) {
+  const file = sq.charCodeAt(0) - 97;
+  const rank = parseInt(sq[1], 10) - 1;
+  const col = state.orientation === 'w' ? file : 7 - file;
+  const row = state.orientation === 'w' ? 7 - rank : rank;
+  const sqW = rect.width / 8;
+  const sqH = rect.height / 8;
+  return {
+    x: rect.left + (col + 0.5) * sqW,
+    y: rect.top + (row + 0.5) * sqH
+  };
+}
+
+function squareFromClientPoint(clientX, clientY, cachedRect = null, edgeMarginPx = 0) {
+  const rect =
+    cachedRect && cachedRect.width > 0 ? cachedRect : dom.board.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+
   if (
-    clientX < rect.left ||
-    clientX >= rect.right ||
-    clientY < rect.top ||
-    clientY >= rect.bottom
+    clientX < rect.left - edgeMarginPx ||
+    clientX >= rect.right + edgeMarginPx ||
+    clientY < rect.top - edgeMarginPx ||
+    clientY >= rect.bottom + edgeMarginPx
   ) {
     return null;
   }
-  const col = Math.min(7, Math.max(0, Math.floor(((clientX - rect.left) / rect.width) * 8)));
-  const row = Math.min(7, Math.max(0, Math.floor(((clientY - rect.top) / rect.height) * 8)));
+
+  const clampedX = Math.min(rect.right - 0.5, Math.max(rect.left, clientX));
+  const clampedY = Math.min(rect.bottom - 0.5, Math.max(rect.top, clientY));
+  const col = Math.min(7, Math.max(0, Math.floor(((clampedX - rect.left) / rect.width) * 8)));
+  const row = Math.min(7, Math.max(0, Math.floor(((clampedY - rect.top) / rect.height) * 8)));
   return squareFromRowCol(row, col);
+}
+
+/**
+ * Forgiving mobile touch target helper: finds the closest valid target square
+ * within `maxRadiusPx` of the touch point so slightly off-edge taps still register cleanly.
+ */
+function findNearestTargetSquare(clientX, clientY, rect, candidateSquares, maxRadiusPx) {
+  if (!candidateSquares || candidateSquares.length === 0 || rect.width <= 0) return null;
+  let bestSq = null;
+  let bestDistSq = maxRadiusPx * maxRadiusPx;
+
+  for (const cand of candidateSquares) {
+    const center = squareCenterClientPoint(cand, rect);
+    const dx = clientX - center.x;
+    const dy = clientY - center.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= bestDistSq) {
+      bestDistSq = d2;
+      bestSq = cand;
+    }
+  }
+  return bestSq;
+}
+
+/**
+ * Updates selection, legal-move dots/rings, pre-move highlights, and drag classes IN-PLACE
+ * on the existing 64 `.square` DOM nodes without calling `innerHTML = ''` (preventing touch
+ * pointer-target detachment and layout thrashing on mobile browsers).
+ */
+function syncBoardInteractiveHighlights() {
+  if (dom.board.children.length !== 64) {
+    renderBoard();
+    return;
+  }
+
+  const legalMap = new Map();
+  for (const m of state.legalTargetsFromSelected) {
+    if (!legalMap.has(m.to)) {
+      legalMap.set(m.to, m);
+    }
+  }
+
+  const interactive = canUserMoveNow();
+  const canPremove = canUserQueuePremoveNow();
+  const premoveTargetSet = new Set(state.premoveTargets);
+  const activeTurn = state.chess.turn();
+
+  for (let i = 0; i < 64; i++) {
+    const sqEl = dom.board.children[i];
+    const sq = sqEl.dataset.square;
+    const pieceColor = sqEl.dataset.pieceColor || '';
+    const hasPiece = pieceColor.length > 0;
+
+    const isPremoveSq = Boolean(
+      canPremove && state.premove && (state.premove.from === sq || state.premove.to === sq)
+    );
+    const isPremoveSelected = Boolean(canPremove && state.premoveSelectedSq === sq);
+    const isSelected = state.selectedSquare === sq;
+
+    const targetMove = legalMap.get(sq);
+    const isLegalCapture = Boolean(
+      targetMove && (targetMove.captured || (targetMove.flags && targetMove.flags.includes('e')))
+    );
+    const isLegalMove = Boolean(targetMove && !isLegalCapture);
+
+    const isPremoveTarget = Boolean(!targetMove && canPremove && premoveTargetSet.has(sq));
+    const isPremoveCapture = Boolean(isPremoveTarget && hasPiece);
+    const isPremoveEmpty = Boolean(isPremoveTarget && !hasPiece);
+
+    const isDraggingOrigin = Boolean(
+      state.drag.active && state.drag.originSq === sq && state.drag.ghostVisible
+    );
+    const isHoverTarget = Boolean(
+      state.drag.active &&
+        state.drag.hoverSq === sq &&
+        (targetMove || (state.drag.isPremoveDrag && premoveTargetSet.has(sq)))
+    );
+
+    const canInteract = Boolean(
+      targetMove ||
+        isPremoveTarget ||
+        (hasPiece &&
+          ((interactive && pieceColor === activeTurn) ||
+            (canPremove && pieceColor === state.playerColor)))
+    );
+
+    sqEl.classList.toggle('sq-premove', isPremoveSq);
+    sqEl.classList.toggle('sq-premove-selected', isPremoveSelected);
+    sqEl.classList.toggle('sq-selected', isSelected);
+    sqEl.classList.toggle('sq-legal-capture', isLegalCapture);
+    sqEl.classList.toggle('sq-legal-move', isLegalMove);
+    sqEl.classList.toggle('sq-premove-capture', isPremoveCapture);
+    sqEl.classList.toggle('sq-premove-move', isPremoveEmpty);
+    sqEl.classList.toggle('dragging-origin', isDraggingOrigin);
+    sqEl.classList.toggle('sq-hover-target', isHoverTarget);
+    sqEl.classList.toggle('can-interact', canInteract);
+  }
 }
 
 function renderBoard() {
@@ -1386,6 +1724,7 @@ function renderBoard() {
       const sqEl = document.createElement('div');
       sqEl.className = `square ${isLight ? 'sq-light' : 'sq-dark'}`;
       sqEl.dataset.square = sq;
+      sqEl.dataset.pieceColor = piece ? piece.color : '';
       sqEl.setAttribute('role', 'gridcell');
 
       if (snap.lastMove && (snap.lastMove.from === sq || snap.lastMove.to === sq)) {
@@ -1420,7 +1759,7 @@ function renderBoard() {
         sqEl.classList.add('can-interact');
       }
 
-      if (state.drag.active && state.drag.originSq === sq && state.drag.moved) {
+      if (state.drag.active && state.drag.originSq === sq && state.drag.ghostVisible) {
         sqEl.classList.add('dragging-origin');
       }
       if (
@@ -1628,14 +1967,14 @@ function buildArrowPolygonElement({ from, to, color, opacity = 0.85, shaftHalf =
 }
 
 /* ==========================================================================
-   Pointer Drag-and-Drop & Click-to-Move Handlers
+   Pointer Drag-and-Drop & Click-to-Move Handlers (60fps Mobile + Desktop)
    ========================================================================== */
 
 function setupBoardInteractions() {
-  dom.board.addEventListener('pointerdown', onBoardPointerDown);
-  window.addEventListener('pointermove', onWindowPointerMove);
-  window.addEventListener('pointerup', onWindowPointerUp);
-  window.addEventListener('pointercancel', onWindowPointerUp);
+  dom.board.addEventListener('pointerdown', onBoardPointerDown, { passive: false });
+  window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+  window.addEventListener('pointerup', onWindowPointerUp, { passive: true });
+  window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
   dom.board.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     clearPremove(true);
@@ -1643,22 +1982,98 @@ function setupBoardInteractions() {
 
   // Prevent touch drag on the chessboard from scrolling the page or triggering iOS pull-to-refresh
   dom.board.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 1 && e.cancelable) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+  dom.board.addEventListener(
     'touchmove',
     (e) => {
-      e.preventDefault();
+      if (e.cancelable) {
+        e.preventDefault();
+      }
     },
     { passive: false }
   );
 }
 
-function positionDragGhost(clientX, clientY) {
-  const boardRect = dom.board.getBoundingClientRect();
-  const sqSize = boardRect.width / 8;
+function updateDragGhostTransform(clientX, clientY) {
+  const sqSize = state.drag.sqSize || 60;
+  // Subtle upward finger-clearance lift on touch while sliding so fingertip doesn't obscure the piece
+  const touchLiftY =
+    state.drag.pointerType === 'touch' && state.drag.moved ? sqSize * 0.22 : 0;
+  dom.dragGhost.style.transform = `translate3d(${(clientX - sqSize / 2).toFixed(1)}px, ${(
+    clientY -
+    sqSize / 2 -
+    touchLiftY
+  ).toFixed(1)}px, 0)`;
+}
+
+function beginPiecePointerDrag({
+  e,
+  sq,
+  piece,
+  isPremoveDrag,
+  wasAlreadySelected,
+  boardRect
+}) {
+  const code = `${piece.color}${piece.type.toUpperCase()}`;
+  const sqSize = boardRect.width > 0 ? boardRect.width / 8 : 60;
+
+  state.drag = {
+    active: true,
+    moved: false,
+    ghostVisible: true,
+    isPremoveDrag,
+    pointerId: e.pointerId ?? null,
+    pointerType: e.pointerType || 'mouse',
+    originSq: sq,
+    pieceCode: code,
+    wasAlreadySelected,
+    startX: e.clientX,
+    startY: e.clientY,
+    hoverSq: sq,
+    boardRect,
+    sqSize
+  };
+
+  if (e.pointerId !== undefined && e.pointerId !== null) {
+    try {
+      dom.board.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointerId
+    }
+  }
+
+  dom.dragGhost.innerHTML = '';
+  dom.dragGhost.appendChild(createPieceSvgEl(code, 'drag-piece-svg'));
   dom.dragGhost.style.width = `${sqSize}px`;
   dom.dragGhost.style.height = `${sqSize}px`;
-  dom.dragGhost.style.transform = `translate3d(${clientX - sqSize / 2}px, ${
-    clientY - sqSize / 2
-  }px, 0)`;
+  updateDragGhostTransform(e.clientX, e.clientY);
+  dom.dragGhost.classList.remove('hidden');
+}
+
+function releaseActiveDragState() {
+  if (state.drag.pointerId !== null && state.drag.pointerId !== undefined) {
+    try {
+      if (dom.board.hasPointerCapture(state.drag.pointerId)) {
+        dom.board.releasePointerCapture(state.drag.pointerId);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  state.drag.active = false;
+  state.drag.moved = false;
+  state.drag.ghostVisible = false;
+  state.drag.isPremoveDrag = false;
+  state.drag.pointerId = null;
+  state.drag.hoverSq = null;
+  dom.dragGhost.classList.add('hidden');
 }
 
 function onBoardPointerDown(e) {
@@ -1671,16 +2086,24 @@ function onBoardPointerDown(e) {
     if (state.selectedSquare) {
       state.selectedSquare = null;
       state.legalTargetsFromSelected = [];
-      renderBoard();
+      syncBoardInteractiveHighlights();
     }
     return;
   }
 
   if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+  if (e.cancelable) {
+    e.preventDefault();
+  }
   audio.ensureContext();
 
-  const sq = squareFromClientPoint(e.clientX, e.clientY);
+  const boardRect = dom.board.getBoundingClientRect();
+  const sqSize = boardRect.width > 0 ? boardRect.width / 8 : 60;
+  const sq = squareFromClientPoint(e.clientX, e.clientY, boardRect, 0);
   if (!sq) return;
+
+  const isTouchLike = e.pointerType === 'touch' || e.pointerType === 'pen';
 
   // --- PRE-MOVE QUEUING MODE (while it is the bot's turn) ---
   if (!canUserMoveNow()) {
@@ -1688,144 +2111,202 @@ function onBoardPointerDown(e) {
       return;
     }
 
-    // 1) Click-to-premove: if a friendly origin piece is already selected and sq is a reachable target
-    if (state.premoveSelectedSq && state.premoveTargets.includes(sq)) {
-      queuePremove(state.premoveSelectedSq, sq);
-      return;
+    const pieceOnSq = state.chess.get(sq);
+    const isFriendlyPiece = Boolean(pieceOnSq && pieceOnSq.color === state.playerColor);
+
+    // 1) Tap-to-premove: execute immediately on pointerdown (with forgiving touch radius)
+    if (state.premoveSelectedSq) {
+      let premoveTargetSq = state.premoveTargets.includes(sq) ? sq : null;
+      if (!premoveTargetSq && isTouchLike && !isFriendlyPiece) {
+        premoveTargetSq = findNearestTargetSquare(
+          e.clientX,
+          e.clientY,
+          boardRect,
+          state.premoveTargets,
+          sqSize * 0.62
+        );
+      }
+      if (premoveTargetSq && premoveTargetSq !== state.premoveSelectedSq) {
+        queuePremove(state.premoveSelectedSq, premoveTargetSq);
+        return;
+      }
     }
 
-    // 2) Clicked a friendly piece -> start pre-move click/drag selection
-    const piece = state.chess.get(sq);
-    if (piece && piece.color === state.playerColor) {
+    // 2) Touched/Clicked a friendly piece -> start pre-move selection & zero-lag drag
+    if (isFriendlyPiece) {
       const wasAlreadyPremoveSelected = state.premoveSelectedSq === sq;
       state.premove = null; // Clear old queued premove when initiating a new one
       state.premoveSelectedSq = sq;
       state.premoveTargets = computePremoveTargets(state.chess, sq, state.playerColor);
 
-      const code = `${piece.color}${piece.type.toUpperCase()}`;
-      state.drag = {
-        active: true,
-        moved: false,
+      beginPiecePointerDrag({
+        e,
+        sq,
+        piece: pieceOnSq,
         isPremoveDrag: true,
-        originSq: sq,
-        pieceCode: code,
         wasAlreadySelected: wasAlreadyPremoveSelected,
-        startX: e.clientX,
-        startY: e.clientY,
-        hoverSq: sq
-      };
-
-      dom.dragGhost.innerHTML = '';
-      dom.dragGhost.appendChild(createPieceSvgEl(code, 'drag-piece-svg'));
-      positionDragGhost(e.clientX, e.clientY);
-      renderBoard();
+        boardRect
+      });
+      syncBoardInteractiveHighlights();
       renderLiveHeader();
       return;
     }
 
-    // 3) Clicked an empty square or enemy piece -> cancel queued pre-move cleanly
+    // 3) Touched/Clicked an empty square or enemy piece -> cancel queued pre-move cleanly
     clearPremove(true);
     return;
   }
 
   // --- NORMAL LIVE TURN MODE ---
-  // 1) Click-to-move: if a piece is already selected and user clicks one of its legal target squares
-  if (
-    state.selectedSquare &&
-    state.legalTargetsFromSelected.some((m) => m.to === sq)
-  ) {
-    tryPlayerMove(state.selectedSquare, sq);
-    return;
+  const movableTurn = state.chess.turn();
+  const pieceOnSq = state.chess.get(sq);
+  const isFriendlyMovable = Boolean(pieceOnSq && pieceOnSq.color === movableTurn);
+
+  // 1) Tap-to-move: if a piece is already selected and user taps a legal target square,
+  // fire IMMEDIATELY on pointerdown with forgiving mobile touch hit radius
+  if (state.selectedSquare) {
+    const legalDestList = state.legalTargetsFromSelected.map((m) => m.to);
+    let matchedTarget = legalDestList.includes(sq) ? sq : null;
+    if (!matchedTarget && isTouchLike && !isFriendlyMovable) {
+      matchedTarget = findNearestTargetSquare(
+        e.clientX,
+        e.clientY,
+        boardRect,
+        legalDestList,
+        sqSize * 0.62
+      );
+    }
+    if (matchedTarget) {
+      tryPlayerMove(state.selectedSquare, matchedTarget);
+      return;
+    }
   }
 
-  // 2) Check if clicked square contains one of the active side's pieces
-  const piece = state.chess.get(sq);
-  const movableTurn = state.chess.turn();
-  if (piece && piece.color === movableTurn) {
+  // 2) Touched/Clicked one of the active side's pieces -> instant pickup & legal dots
+  if (isFriendlyMovable) {
     const wasSelected = state.selectedSquare === sq;
     state.selectedSquare = sq;
     state.legalTargetsFromSelected = state.chess.moves({ square: sq, verbose: true });
 
-    const code = `${piece.color}${piece.type.toUpperCase()}`;
-    state.drag = {
-      active: true,
-      moved: false,
+    beginPiecePointerDrag({
+      e,
+      sq,
+      piece: pieceOnSq,
       isPremoveDrag: false,
-      originSq: sq,
-      pieceCode: code,
       wasAlreadySelected: wasSelected,
-      startX: e.clientX,
-      startY: e.clientY,
-      hoverSq: sq
-    };
-
-    dom.dragGhost.innerHTML = '';
-    dom.dragGhost.appendChild(createPieceSvgEl(code, 'drag-piece-svg'));
-    positionDragGhost(e.clientX, e.clientY);
-    renderBoard();
+      boardRect
+    });
+    syncBoardInteractiveHighlights();
     return;
   }
 
-  // 3) Clicked empty or enemy non-target square -> clear selection
+  // 3) Touched/Clicked empty or enemy non-target square -> clear selection in-place
   if (state.selectedSquare) {
     state.selectedSquare = null;
     state.legalTargetsFromSelected = [];
-    renderBoard();
+    syncBoardInteractiveHighlights();
   }
 }
 
 function onWindowPointerMove(e) {
   if (!state.drag.active) return;
-
-  const dist = Math.hypot(e.clientX - state.drag.startX, e.clientY - state.drag.startY);
-  if (!state.drag.moved && dist > 4) {
-    state.drag.moved = true;
-    dom.dragGhost.classList.remove('hidden');
-    const originEl = dom.board.querySelector(`[data-square="${state.drag.originSq}"]`);
-    if (originEl) originEl.classList.add('dragging-origin');
+  if (
+    state.drag.pointerId !== null &&
+    e.pointerId !== undefined &&
+    e.pointerId !== state.drag.pointerId
+  ) {
+    return;
   }
 
-  if (state.drag.moved) {
-    positionDragGhost(e.clientX, e.clientY);
-    const overSq = squareFromClientPoint(e.clientX, e.clientY);
-    if (overSq !== state.drag.hoverSq) {
-      const prevEl = state.drag.hoverSq
-        ? dom.board.querySelector(`[data-square="${state.drag.hoverSq}"]`)
-        : null;
-      if (prevEl) prevEl.classList.remove('sq-hover-target');
+  const dx = e.clientX - state.drag.startX;
+  const dy = e.clientY - state.drag.startY;
+  if (!state.drag.moved && dx * dx + dy * dy > 9) {
+    state.drag.moved = true;
+  }
 
-      state.drag.hoverSq = overSq;
-      const isValidHover = state.drag.isPremoveDrag
-        ? Boolean(overSq && state.premoveTargets.includes(overSq))
-        : Boolean(overSq && state.legalTargetsFromSelected.some((m) => m.to === overSq));
+  updateDragGhostTransform(e.clientX, e.clientY);
 
-      if (isValidHover) {
-        const nextEl = dom.board.querySelector(`[data-square="${overSq}"]`);
-        if (nextEl) nextEl.classList.add('sq-hover-target');
-      }
+  const overSq = squareFromClientPoint(
+    e.clientX,
+    e.clientY,
+    state.drag.boardRect,
+    state.drag.sqSize * 0.42
+  );
+  if (overSq !== state.drag.hoverSq) {
+    const prevEl = state.drag.hoverSq
+      ? dom.board.querySelector(`[data-square="${state.drag.hoverSq}"]`)
+      : null;
+    if (prevEl) prevEl.classList.remove('sq-hover-target');
+
+    state.drag.hoverSq = overSq;
+    const isValidHover = state.drag.isPremoveDrag
+      ? Boolean(overSq && state.premoveTargets.includes(overSq))
+      : Boolean(overSq && state.legalTargetsFromSelected.some((m) => m.to === overSq));
+
+    if (isValidHover) {
+      const nextEl = dom.board.querySelector(`[data-square="${overSq}"]`);
+      if (nextEl) nextEl.classList.add('sq-hover-target');
     }
   }
 }
 
+function onWindowPointerCancel(e) {
+  if (!state.drag.active) return;
+  if (
+    state.drag.pointerId !== null &&
+    e.pointerId !== undefined &&
+    e.pointerId !== state.drag.pointerId
+  ) {
+    return;
+  }
+  releaseActiveDragState();
+  syncBoardInteractiveHighlights();
+}
+
 function onWindowPointerUp(e) {
   if (!state.drag.active) return;
+  if (
+    state.drag.pointerId !== null &&
+    e.pointerId !== undefined &&
+    e.pointerId !== state.drag.pointerId
+  ) {
+    return;
+  }
 
   const dragInfo = { ...state.drag };
-  state.drag.active = false;
-  state.drag.moved = false;
-  state.drag.isPremoveDrag = false;
-  state.drag.hoverSq = null;
-  dom.dragGhost.classList.add('hidden');
+  releaseActiveDragState();
 
-  const dropSq = squareFromClientPoint(e.clientX, e.clientY);
+  const rect =
+    dragInfo.boardRect && dragInfo.boardRect.width > 0
+      ? dragInfo.boardRect
+      : dom.board.getBoundingClientRect();
+  const sqSize = dragInfo.sqSize || rect.width / 8 || 60;
+  const isTouchLike = dragInfo.pointerType === 'touch' || dragInfo.pointerType === 'pen';
 
-  // Handle completing a Pre-move drag/click
+  let dropSq = squareFromClientPoint(e.clientX, e.clientY, rect, sqSize * 0.42);
+
+  // Handle completing a Pre-move drag/tap
   if (dragInfo.isPremoveDrag) {
     if (!canUserQueuePremoveNow()) {
-      // Bot finished moving mid-drag -> clear stale premove drag cleanly
       clearPremove(true);
       return;
     }
+    if (
+      isTouchLike &&
+      dragInfo.moved &&
+      dropSq !== dragInfo.originSq &&
+      (!dropSq || !state.premoveTargets.includes(dropSq))
+    ) {
+      dropSq =
+        findNearestTargetSquare(
+          e.clientX,
+          e.clientY,
+          rect,
+          state.premoveTargets,
+          sqSize * 0.58
+        ) || dropSq;
+    }
+
     if (
       dropSq &&
       dropSq !== dragInfo.originSq &&
@@ -1838,27 +2319,35 @@ function onWindowPointerUp(e) {
       clearPremove(true);
       return;
     }
-    renderBoard();
+    syncBoardInteractiveHighlights();
     return;
   }
 
-  // Handle completing a normal live-turn drag/click
+  // Handle completing a normal live-turn drag/tap
+  const legalDestList = state.legalTargetsFromSelected.map((m) => m.to);
   if (
-    dropSq &&
+    isTouchLike &&
+    dragInfo.moved &&
     dropSq !== dragInfo.originSq &&
-    state.legalTargetsFromSelected.some((m) => m.to === dropSq)
+    (!dropSq || !legalDestList.includes(dropSq))
   ) {
+    dropSq =
+      findNearestTargetSquare(e.clientX, e.clientY, rect, legalDestList, sqSize * 0.58) ||
+      dropSq;
+  }
+
+  if (dropSq && dropSq !== dragInfo.originSq && legalDestList.includes(dropSq)) {
     tryPlayerMove(dragInfo.originSq, dropSq);
     return;
   }
 
-  // If user simply clicked the already-selected piece without dragging, toggle selection off
+  // If user simply tapped/clicked the already-selected piece without dragging, toggle selection off
   if (dropSq === dragInfo.originSq && dragInfo.wasAlreadySelected && !dragInfo.moved) {
     state.selectedSquare = null;
     state.legalTargetsFromSelected = [];
   }
 
-  renderBoard();
+  syncBoardInteractiveHighlights();
 }
 
 /* ==========================================================================

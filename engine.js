@@ -172,15 +172,23 @@ export const PIECE_VALUES = {
 };
 
 /**
+ * Converts centipawns / mate into Lichess Win% [0..100]:
+ * Win% = 50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)
+ */
+export function cpToWinPercent(cp, mate = null) {
+  if (mate !== null && mate !== undefined) {
+    if (mate > 0) return 100;
+    if (mate < 0) return 0;
+  }
+  const clamped = Math.max(-1000, Math.min(1000, cp || 0));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+}
+
+/**
  * Converts White-perspective centipawns / mate into White Expected Win Probability [0..1].
  */
 export function whiteWinProbability(whiteCp, whiteMate = null) {
-  if (whiteMate !== null && whiteMate !== undefined) {
-    if (whiteMate > 0) return 1.0;
-    if (whiteMate < 0) return 0.0;
-  }
-  const clamped = Math.max(-1500, Math.min(1500, whiteCp || 0));
-  return 1 / (1 + Math.exp(-0.00368208 * clamped));
+  return cpToWinPercent(whiteCp, whiteMate) / 100;
 }
 
 /**
@@ -240,12 +248,53 @@ function isPrefixInBook(sanListUpToPly) {
 }
 
 /**
- * Move accuracy formula (0 - 100) from win-probability drop deltaW in [0..1].
+ * Computes combined Win%-drop and capped Centipawn-Loss (CPL) penalty metric
+ * so blunders are strictly penalized even when a position is already tilted.
  */
-export function computeMoveAccuracy(deltaW) {
-  const winLossPct = Math.max(0, deltaW * 100);
-  const raw = 103.1668 * Math.exp(-0.04354 * winLossPct) - 3.1669;
+export function computeMoveLossMetric(winPercentLoss, effectiveCpl = 0) {
+  const wLoss = Math.max(0, winPercentLoss || 0);
+  const cpl = Math.max(0, effectiveCpl || 0);
+  return Math.max(wLoss * 1.45, cpl * 0.135);
+}
+
+/**
+ * Lichess-style per-move accuracy formula (0 - 100) from Win% drop [0..100] and capped CPL:
+ * 103.1668 * exp(-0.04354 * lossMetric) - 3.1669, clamped to [0, 100].
+ */
+export function computeMoveAccuracy(winPercentLoss, effectiveCpl = 0) {
+  const lossMetric = computeMoveLossMetric(winPercentLoss, effectiveCpl);
+  const raw = 103.1668 * Math.exp(-0.04354 * lossMetric) - 3.1669;
   return Math.max(0, Math.min(100, raw));
+}
+
+/**
+ * Aggregates per-move accuracies into overall player Game Accuracy [0..100]
+ * using Lichess's 50% volatility/impact-weighted mean + 50% harmonic mean
+ * so games with multiple blunders land around 35%–50%, club play around 65%–75%,
+ * and 90%+ requires near-flawless play.
+ */
+export function computeGameAccuracy(moveEntries) {
+  if (!moveEntries || moveEntries.length === 0) return 100;
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+  let harmonicDenom = 0;
+
+  for (const entry of moveEntries) {
+    const acc = typeof entry === 'number' ? entry : entry.accuracy;
+    const lossMetric = typeof entry === 'number' ? Math.max(0, (100 - acc) * 0.35) : entry.lossMetric || 0;
+    const clampedAcc = Math.max(0, Math.min(100, acc));
+    const weight = 1 + 0.06 * Math.max(0, lossMetric);
+
+    weightedSum += weight * clampedAcc;
+    weightTotal += weight;
+    harmonicDenom += 1 / Math.max(10, clampedAcc);
+  }
+
+  const weightedMean = weightTotal > 0 ? weightedSum / weightTotal : 100;
+  const harmonicMean = harmonicDenom > 0 ? moveEntries.length / harmonicDenom : 100;
+  const blended = 0.5 * weightedMean + 0.5 * harmonicMean;
+  return Number(Math.max(0, Math.min(100, blended)).toFixed(1));
 }
 
 /**
@@ -897,9 +946,16 @@ export class StockfishEngine {
    * @param {Array<Object>} params.moves Array of N move records (ply 1..N):
    *   { ply, color, san, uci, from, to, piece, captured, promotion, flags, fenBefore, fenAfter }
    * @param {Function} params.uciToSanHelper Function (fen, uci) => SAN string
-   * @param {Function} params.onProgress Callback ({ current, total, percent })
+   * @param {Function} [params.sacrificeEvaluator] Optional Chess.js SEE sacrifice analyzer
+   * @param {Function} [params.onProgress] Callback ({ current, total, percent })
    */
-  async analyzeFullGame({ positions, moves, uciToSanHelper, onProgress = null }) {
+  async analyzeFullGame({
+    positions,
+    moves,
+    uciToSanHelper,
+    sacrificeEvaluator = null,
+    onProgress = null
+  }) {
     await this.init();
 
     // Cancel any ongoing play/analysis search first
@@ -930,6 +986,7 @@ export class StockfishEngine {
           whiteCp: whiteWon ? 10000 : -10000,
           whiteMate: null,
           matedTurn: pos.turn,
+          whiteWinPct: whiteWon ? 100 : 0,
           whiteWinProb: whiteWon ? 1.0 : 0.0,
           evalLabel: whiteWon ? '1-0' : '0-1',
           barPercent: whiteWon ? 100 : 0
@@ -939,6 +996,7 @@ export class StockfishEngine {
           bestMove: null,
           whiteCp: 0,
           whiteMate: null,
+          whiteWinPct: 50,
           whiteWinProb: 0.5,
           evalLabel: '0.0',
           barPercent: 50
@@ -954,12 +1012,14 @@ export class StockfishEngine {
           return { aborted: true };
         }
 
+        const winPct = cpToWinPercent(res.whiteCp, res.whiteMate);
         posEvals[i] = {
           bestMove: res.bestMove,
           pv: res.pv,
           whiteCp: res.whiteCp,
           whiteMate: res.whiteMate,
-          whiteWinProb: whiteWinProbability(res.whiteCp, res.whiteMate),
+          whiteWinPct: winPct,
+          whiteWinProb: winPct / 100,
           evalLabel: formatEvalLabel(res.whiteCp, res.whiteMate),
           barPercent: evalToWhiteBarPercent(res.whiteCp, res.whiteMate)
         };
@@ -979,8 +1039,8 @@ export class StockfishEngine {
     const openingName = detectOpening(allSans);
 
     const classifiedMoves = [];
-    const whiteAccuracies = [];
-    const blackAccuracies = [];
+    const whiteMoveMetrics = [];
+    const blackMoveMetrics = [];
 
     const summary = {
       w: { brilliant: 0, great: 0, best: 0, good: 0, inaccuracy: 0, mistake: 0, blunder: 0 },
@@ -997,12 +1057,14 @@ export class StockfishEngine {
       const posAfterMeta = positions[idx + 1];
 
       const isWhite = move.color === 'w';
-      const moverWinBefore = isWhite ? before.whiteWinProb : 1 - before.whiteWinProb;
-      const moverWinAfter = isWhite ? after.whiteWinProb : 1 - after.whiteWinProb;
+      const moverWinPctBefore = isWhite ? before.whiteWinPct : 100 - before.whiteWinPct;
+      const moverWinPctAfter = isWhite ? after.whiteWinPct : 100 - after.whiteWinPct;
+      const moverWinBefore = moverWinPctBefore / 100;
+      const moverWinAfter = moverWinPctAfter / 100;
 
       const playedBest = Boolean(before.bestMove && move.uci === before.bestMove);
-      const rawDeltaW = moverWinBefore - moverWinAfter;
-      const deltaW = playedBest ? 0 : Math.max(0, rawDeltaW);
+      const winPercentLoss = playedBest ? 0 : Math.max(0, moverWinPctBefore - moverWinPctAfter);
+      const deltaW = winPercentLoss / 100;
 
       const moverCpBefore = isWhite ? before.whiteCp : -before.whiteCp;
       const moverCpAfter = isWhite ? after.whiteCp : -after.whiteCp;
@@ -1021,56 +1083,88 @@ export class StockfishEngine {
           ((isWhite && after.whiteMate > 0) || (!isWhite && after.whiteMate < 0)));
 
       const moverAllowedMate =
-        after.whiteMate !== null &&
-        after.whiteMate !== undefined &&
-        ((isWhite && after.whiteMate < 0) || (!isWhite && after.whiteMate > 0));
+        (posAfterMeta.isCheckmate && posAfterMeta.turn === move.color) ||
+        (after.whiteMate !== null &&
+          after.whiteMate !== undefined &&
+          ((isWhite && after.whiteMate < 0) || (!isWhite && after.whiteMate > 0)));
 
       const opponentAlreadyHadMate =
         before.whiteMate !== null &&
         before.whiteMate !== undefined &&
         ((isWhite && before.whiteMate < 0) || (!isWhite && before.whiteMate > 0));
 
-      // Sacrifice check for Brilliant (!!) and Rook Sacrifice detection:
-      const capturedVal = move.captured ? PIECE_VALUES[move.captured] || 0 : 0;
-      let offeredSacrifice = false;
-      let offeredRookSacrifice = false;
-
-      if (posAfterMeta.legalCaptures && posAfterMeta.legalCaptures.length > 0) {
-        const bestReplyUci = after.bestMove;
-        for (const cap of posAfterMeta.legalCaptures) {
-          const victimVal = PIECE_VALUES[cap.captured] || 0;
-          const attackerVal = PIECE_VALUES[cap.piece] || 0;
-          const isBestReply = bestReplyUci && cap.uci === bestReplyUci;
-
-          if (
-            (isBestReply && victimVal >= 3 && victimVal > capturedVal) ||
-            (victimVal >= 3 && victimVal - attackerVal >= 2 && victimVal > capturedVal) ||
-            (cap.captured === 'r' &&
-              move.piece === 'r' &&
-              cap.to === move.to &&
-              victimVal > capturedVal &&
-              (isBestReply || attackerVal <= 5))
-          ) {
-            offeredSacrifice = true;
-            if (cap.captured === 'r') {
-              offeredRookSacrifice = true;
-            }
-          }
+      // Compute capped Centipawn Loss (effectiveCpl) for strict Lichess-style accuracy & blunder grading
+      let effectiveCpl = 0;
+      if (!playedBest) {
+        if (!opponentAlreadyHadMate && moverAllowedMate) {
+          effectiveCpl = Math.max(360, Math.min(700, Math.max(-350, moverCpBefore) + 700));
+        } else if (moverHadMate && !moverDeliveredOrKeepsMate) {
+          effectiveCpl = moverWinPctAfter < 65 ? 400 : moverWinPctAfter < 85 ? 200 : 85;
+        } else if (opponentAlreadyHadMate && moverAllowedMate) {
+          effectiveCpl = 15;
+        } else if (Math.abs(moverCpBefore) >= 600) {
+          // Damp minor horizon drift in lopsided positions, preserve genuine piece blunders
+          effectiveCpl = cpLoss <= 50 ? cpLoss * 0.25 : Math.min(500, cpLoss * 0.65);
+        } else {
+          effectiveCpl = Math.min(600, cpLoss);
         }
       }
 
       const inBook = isPrefixInBook(allSans.slice(0, idx + 1));
       const deliveredCheckmate = Boolean(posAfterMeta.isCheckmate || move.san.includes('#'));
 
+      // Strict True-Sacrifice Detection for Brilliant (!!) & Rook Sacrifice:
+      // Must leave a non-pawn piece (N, B, R, Q) genuinely hanging/en prise or give up >= 2 net material
+      // compared to before the move (excluding promotions and trivial equal recaptures/trades).
+      let isTrueSacrifice = false;
+      let isTrueRookSacrifice = false;
+
+      if (!move.promotion && !deliveredCheckmate && !inBook && idx >= 4) {
+        if (typeof sacrificeEvaluator === 'function') {
+          const sacRes = sacrificeEvaluator({
+            move,
+            idx,
+            positions,
+            moves,
+            bestReplyUci: after.bestMove
+          });
+          if (sacRes && sacRes.isTrueSacrifice && sacRes.netSacrificed >= 2) {
+            isTrueSacrifice = true;
+            isTrueRookSacrifice = Boolean(sacRes.isRookSacrifice);
+          }
+        } else if (posAfterMeta.legalCaptures && posAfterMeta.legalCaptures.length > 0) {
+          // Strict fallback when chess.js evaluator is unavailable: only count when Stockfish's best reply
+          // directly captures the moved non-pawn piece for >= 2 net gain above what was captured.
+          const capturedVal = move.captured ? PIECE_VALUES[move.captured] || 0 : 0;
+          const bestReplyUci = after.bestMove;
+          for (const cap of posAfterMeta.legalCaptures) {
+            const victimVal = PIECE_VALUES[cap.captured] || 0;
+            if (
+              bestReplyUci &&
+              cap.uci === bestReplyUci &&
+              cap.to === move.to &&
+              victimVal >= 3 &&
+              victimVal - capturedVal >= 2
+            ) {
+              isTrueSacrifice = true;
+              if (cap.captured === 'r') {
+                isTrueRookSacrifice = true;
+              }
+            }
+          }
+        }
+      }
+
+      // Eval gates for Brilliant (!!):
+      // 1) evalDrop <= 0.25 pawns (<= 25 cp) vs engine best move (and doesn't throw away forced mate)
+      // 2) resulting position eval is not losing (>= -0.5 pawns / >= -50 cp for mover)
+      const soundSacrificeEvalDrop =
+        playedBest || (cpLoss <= 25 && !(moverHadMate && !moverDeliveredOrKeepsMate));
+      const soundSacrificePosition = moverCpAfter >= -50 && !moverAllowedMate;
+
       let classification;
 
-      if (
-        offeredSacrifice &&
-        deltaW <= 0.025 &&
-        moverWinAfter >= 0.52 &&
-        moverWinBefore <= 0.985 &&
-        idx >= 4
-      ) {
+      if (isTrueSacrifice && soundSacrificeEvalDrop && soundSacrificePosition) {
         classification = {
           key: 'brilliant',
           label: 'Brilliant',
@@ -1079,15 +1173,18 @@ export class StockfishEngine {
           summaryBucket: 'brilliant'
         };
       } else if (
-        (playedBest || deltaW <= 0.012) &&
+        (playedBest || (cpLoss <= 12 && deltaW <= 0.012)) &&
         !inBook &&
         idx >= 4 &&
-        ((!moverHadMate && moverDeliveredOrKeepsMate && moverWinBefore < 0.94) ||
-          (prevDeltaW >= 0.12 && moverWinAfter >= 0.55 && moverWinBefore <= 0.9) ||
-          (moverWinBefore >= 0.3 &&
-            moverWinBefore <= 0.72 &&
+        !moverAllowedMate &&
+        !(moverHadMate && !moverDeliveredOrKeepsMate) &&
+        ((!moverHadMate && moverDeliveredOrKeepsMate && moverCpBefore < 600) ||
+          (prevDeltaW >= 0.12 && moverCpAfter >= -25 && moverCpBefore <= 500) ||
+          (moverCpBefore >= -150 &&
+            moverCpBefore <= 250 &&
             (move.captured || move.san.includes('+')) &&
-            playedBest))
+            playedBest &&
+            prevDeltaW >= 0.04))
       ) {
         classification = {
           key: 'great',
@@ -1096,7 +1193,7 @@ export class StockfishEngine {
           badgeText: '!',
           summaryBucket: 'great'
         };
-      } else if (inBook && deltaW <= 0.025) {
+      } else if (inBook && cpLoss <= 30 && deltaW <= 0.03) {
         classification = {
           key: 'book',
           label: 'Book Move',
@@ -1104,7 +1201,10 @@ export class StockfishEngine {
           badgeText: 'Book',
           summaryBucket: 'good'
         };
-      } else if (playedBest || (deltaW <= 0.015 && cpLoss <= 15)) {
+      } else if (
+        playedBest ||
+        (cpLoss <= 15 && deltaW <= 0.02 && !(moverHadMate && !moverDeliveredOrKeepsMate))
+      ) {
         classification = {
           key: 'best',
           label: 'Best Move',
@@ -1114,6 +1214,7 @@ export class StockfishEngine {
         };
       } else if (
         deltaW > 0.2 ||
+        effectiveCpl >= 240 ||
         (!opponentAlreadyHadMate && moverAllowedMate) ||
         (moverHadMate && !moverDeliveredOrKeepsMate && moverWinAfter < 0.65)
       ) {
@@ -1125,7 +1226,8 @@ export class StockfishEngine {
           summaryBucket: 'blunder'
         };
       } else if (
-        deltaW > 0.105 ||
+        deltaW > 0.1 ||
+        effectiveCpl >= 120 ||
         (moverHadMate && !moverDeliveredOrKeepsMate && moverWinAfter < 0.85)
       ) {
         classification = {
@@ -1135,7 +1237,11 @@ export class StockfishEngine {
           badgeText: '?',
           summaryBucket: 'mistake'
         };
-      } else if (deltaW > 0.05 || (moverHadMate && !moverDeliveredOrKeepsMate)) {
+      } else if (
+        deltaW > 0.05 ||
+        effectiveCpl >= 60 ||
+        (moverHadMate && !moverDeliveredOrKeepsMate)
+      ) {
         classification = {
           key: 'inaccuracy',
           label: 'Inaccuracy',
@@ -1153,12 +1259,13 @@ export class StockfishEngine {
         };
       }
 
-      const accuracy = computeMoveAccuracy(deltaW);
+      const lossMetric = playedBest ? 0 : computeMoveLossMetric(winPercentLoss, effectiveCpl);
+      const accuracy = playedBest ? 100 : computeMoveAccuracy(winPercentLoss, effectiveCpl);
       if (isWhite) {
-        whiteAccuracies.push(accuracy);
+        whiteMoveMetrics.push({ accuracy, lossMetric, winPercentLoss, effectiveCpl });
         summary.w[classification.summaryBucket]++;
       } else {
-        blackAccuracies.push(accuracy);
+        blackMoveMetrics.push({ accuracy, lossMetric, winPercentLoss, effectiveCpl });
         summary.b[classification.summaryBucket]++;
       }
 
@@ -1168,12 +1275,11 @@ export class StockfishEngine {
           ? uciToSanHelper(move.fenBefore, bestMoveUci)
           : bestMoveUci;
 
-      // Pick deterministic, non-repeating Hype Chess Coach commentary line
+      // Pick deterministic, non-repeating Hype Chess Coach commentary line.
+      // Only genuine Brilliant (!!) sacrifices can trigger Brilliant or "THE ROOOOOOK!!" reactions!
       let coachCategory;
       let coachLine;
-      const isRookSacMove =
-        offeredRookSacrifice &&
-        (classification.key === 'brilliant' || classification.key === 'great');
+      const isRookSacMove = Boolean(isTrueRookSacrifice && classification.key === 'brilliant');
 
       if (deliveredCheckmate) {
         coachCategory = 'checkmate';
@@ -1200,7 +1306,7 @@ export class StockfishEngine {
         coachCategory = 'blunder';
         coachLine = coachPicker.pick('blunder');
       } else {
-        // 'good' move: solid playable move, draws cleanly from 'best' deck or notes alternative
+        // 'good' move: solid playable move, draws cleanly from 'best' deck
         coachCategory = 'best';
         coachLine = coachPicker.pick('best');
       }
@@ -1213,6 +1319,8 @@ export class StockfishEngine {
         coachCategory,
         coachLine,
         accuracy,
+        winPercentLoss,
+        effectiveCpl,
         deltaW,
         cpLoss,
         evalBefore: before,
@@ -1224,17 +1332,14 @@ export class StockfishEngine {
       prevDeltaW = deltaW;
     }
 
-    const avg = (arr) =>
-      arr.length === 0 ? 100 : arr.reduce((sum, v) => sum + v, 0) / arr.length;
-
     return {
       aborted: false,
       openingName,
       positionEvals: posEvals,
       moves: classifiedMoves,
       accuracy: {
-        w: Number(avg(whiteAccuracies).toFixed(1)),
-        b: Number(avg(blackAccuracies).toFixed(1))
+        w: computeGameAccuracy(whiteMoveMetrics),
+        b: computeGameAccuracy(blackMoveMetrics)
       },
       summary
     };
