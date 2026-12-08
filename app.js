@@ -18,6 +18,7 @@ import {
   detectOpening,
   computeRealisticBotDelayMs
 } from './engine.js';
+import { P2PMultiplayerManager, normalizeRoomCode } from './multiplayer.js';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 
@@ -486,11 +487,36 @@ const state = {
   themeId: localStorage.getItem(STORAGE_KEY_THEME) || 'amethyst',
 
   // Setup preferences
+  setupMode: 'ai', // 'ai' | 'p2p'
   setupSide: 'w', // 'w' | 'b' | 'random'
   setupSeconds: 600, // 0 = Unlimited
   setupIncrement: 0, // Fischer increment in seconds (e.g. 10 for 15+10)
   setupTimeLabel: 'Rapid 10+0',
   setupLevel: 4, // 1..10
+
+  // 1v1 Online Multiplayer ("Play with Friend") state
+  p2pSetupSide: 'random', // 'w' | 'b' | 'random'
+  p2pSetupSeconds: 600,
+  p2pSetupIncrement: 0,
+  p2pSetupTimeLabel: 'Rapid 10+0',
+  isMultiplayer: false,
+  p2pRole: null, // 'host' | 'guest' | null
+  p2pRoomCode: null,
+  p2pCreatingRoom: false,
+  p2pHostingWaiting: false,
+  p2pJoining: false,
+  p2pConnected: false,
+  p2pSessionActive: false,
+  opponentNickname: 'Friend',
+  p2pMatchSeconds: 600,
+  p2pMatchIncrement: 0,
+  p2pMatchTimeLabel: 'Rapid 10+0',
+  p2pLobbyErrorMsg: '',
+  drawOfferSent: false,
+  drawOfferReceived: false,
+  rematchOfferSent: false,
+  rematchOfferReceived: false,
+  p2pAlert: null, // null | { type: 'draw-offer' | 'rematch-offer' | 'disconnect' | 'info', text: string }
 
   // Active match configuration
   chess: new Chess(),
@@ -552,8 +578,8 @@ function getPlayerNickname() {
   return clean.length > 0 ? clean.slice(0, 18) : 'Player';
 }
 
-function getPlayerAvatarInitials() {
-  const name = getPlayerNickname();
+function getAvatarInitialsForName(rawName) {
+  const name = (rawName || '').trim() || 'Player';
   const parts = name.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
@@ -561,11 +587,30 @@ function getPlayerAvatarInitials() {
   return name.slice(0, 2).toUpperCase();
 }
 
+function getPlayerAvatarInitials() {
+  return getAvatarInitialsForName(getPlayerNickname());
+}
+
+function getOpponentNickname() {
+  const clean = (state.opponentNickname || '').trim();
+  return clean.length > 0 ? clean.slice(0, 18) : 'Friend';
+}
+
+function getOpponentDisplayName() {
+  if (state.isMultiplayer) {
+    return getOpponentNickname();
+  }
+  return `Stockfish Lv. ${state.difficultyLevel}`;
+}
+
 /* ==========================================================================
    DOM References
    ========================================================================== */
 
 const dom = {
+  modeTabAi: document.getElementById('mode-tab-ai'),
+  modeTabP2p: document.getElementById('mode-tab-p2p'),
+  p2pLiveDot: document.getElementById('p2p-live-dot'),
   enginePill: document.getElementById('engine-status-pill'),
   engineText: document.getElementById('engine-status-text'),
   themeMenuWrap: document.getElementById('theme-menu-wrap'),
@@ -577,6 +622,13 @@ const dom = {
   iconSoundOn: document.getElementById('icon-sound-on'),
   iconSoundOff: document.getElementById('icon-sound-off'),
   btnTopNewGame: document.getElementById('btn-top-new-game'),
+
+  // Multiplayer live alert strip above board
+  p2pAlertBar: document.getElementById('p2p-alert-bar'),
+  p2pAlertText: document.getElementById('p2p-alert-text'),
+  p2pAlertActions: document.getElementById('p2p-alert-actions'),
+  btnP2pAlertAccept: document.getElementById('btn-p2p-alert-accept'),
+  btnP2pAlertDecline: document.getElementById('btn-p2p-alert-decline'),
 
   // Eval bar
   evalContainer: document.getElementById('eval-bar-container'),
@@ -618,6 +670,7 @@ const dom = {
   gameoverTitle: document.getElementById('gameover-title'),
   gameoverSubtitle: document.getElementById('gameover-subtitle'),
   btnGameoverAnalyze: document.getElementById('btn-gameover-analyze'),
+  btnGameoverRematch: document.getElementById('btn-gameover-rematch'),
   btnGameoverNew: document.getElementById('btn-gameover-new'),
 
   // Tabs
@@ -628,8 +681,10 @@ const dom = {
   panelPlay: document.getElementById('panel-play'),
   panelAnalysis: document.getElementById('panel-analysis'),
 
-  // Setup controls
+  // Setup controls (AI + 1v1 Multiplayer)
   nicknameInput: document.getElementById('nickname-input'),
+  setupAiControls: document.getElementById('setup-ai-controls'),
+  setupAiFooter: document.getElementById('setup-ai-footer'),
   sideSelector: document.getElementById('side-selector'),
   timeSelector: document.getElementById('time-selector'),
   levelGrid: document.getElementById('level-grid'),
@@ -637,6 +692,24 @@ const dom = {
   levelDetailTitle: document.getElementById('level-detail-title'),
   levelDetailElo: document.getElementById('level-detail-elo'),
   levelDetailDesc: document.getElementById('level-detail-desc'),
+  setupP2pControls: document.getElementById('setup-p2p-controls'),
+  p2pLobbyError: document.getElementById('p2p-lobby-error'),
+  p2pActiveRoomCard: document.getElementById('p2p-active-room-card'),
+  p2pRoomStatusPill: document.getElementById('p2p-room-status-pill'),
+  p2pRoomStatusText: document.getElementById('p2p-room-status-text'),
+  p2pRoomCodeDisplay: document.getElementById('p2p-room-code-display'),
+  btnCopyRoomCode: document.getElementById('btn-copy-room-code'),
+  copyCodeBtnText: document.getElementById('copy-code-btn-text'),
+  p2pRoomMeta: document.getElementById('p2p-room-meta'),
+  btnLeaveRoom: document.getElementById('btn-leave-room'),
+  p2pCreateCard: document.getElementById('p2p-create-card'),
+  p2pSideSelector: document.getElementById('p2p-side-selector'),
+  p2pTimeSelector: document.getElementById('p2p-time-selector'),
+  btnCreateRoom: document.getElementById('btn-create-room'),
+  p2pOrDivider: document.getElementById('p2p-or-divider'),
+  p2pJoinCard: document.getElementById('p2p-join-card'),
+  p2pJoinCodeInput: document.getElementById('p2p-join-code-input'),
+  btnJoinRoom: document.getElementById('btn-join-room'),
   selectedThemePill: document.getElementById('selected-theme-pill'),
   setupThemeGrid: document.getElementById('setup-theme-grid'),
   btnStartGame: document.getElementById('btn-start-game'),
@@ -659,6 +732,8 @@ const dom = {
   btnLiveNext: document.getElementById('btn-live-next'),
   btnLiveLast: document.getElementById('btn-live-last'),
   btnAnalyzeLive: document.getElementById('btn-analyze-live'),
+  btnOfferDraw: document.getElementById('btn-offer-draw'),
+  btnLiveRematch: document.getElementById('btn-live-rematch'),
   btnResign: document.getElementById('btn-resign'),
 
   // Analysis / Game Review controls
@@ -757,6 +832,642 @@ function formatClockMs(ms, unlimited = false) {
 }
 
 /* ==========================================================================
+   1v1 WebRTC P2P Multiplayer Controller (PeerJS 4-Character Room Codes)
+   ========================================================================== */
+
+let copyCodeFeedbackTimerId = null;
+let p2pInfoAlertTimerId = null;
+
+function clearP2PInfoAlertTimer() {
+  if (p2pInfoAlertTimerId !== null) {
+    clearTimeout(p2pInfoAlertTimerId);
+    p2pInfoAlertTimerId = null;
+  }
+}
+
+function showTemporaryP2PInfoAlert(text, durationMs = 3500) {
+  clearP2PInfoAlertTimer();
+  state.p2pAlert = { type: 'info', text };
+  renderP2PAlertBar();
+  p2pInfoAlertTimerId = setTimeout(() => {
+    p2pInfoAlertTimerId = null;
+    if (state.p2pAlert && state.p2pAlert.type === 'info') {
+      state.p2pAlert = null;
+      renderP2PAlertBar();
+    }
+  }, durationMs);
+}
+
+const multiplayer = new P2PMultiplayerManager({
+  onRoomCreated({ roomCode }) {
+    state.p2pCreatingRoom = false;
+    state.p2pHostingWaiting = true;
+    state.p2pConnected = false;
+    state.p2pSessionActive = false;
+    state.p2pRole = 'host';
+    state.p2pRoomCode = roomCode;
+    state.p2pLobbyErrorMsg = '';
+    if (dom.copyCodeBtnText) {
+      dom.copyCodeBtnText.textContent = 'Copy Code';
+    }
+
+    const previewColor = state.p2pSetupSide === 'b' ? 'b' : 'w';
+    resetBoardState({
+      playerColor: previewColor,
+      level: state.setupLevel,
+      seconds: state.p2pMatchSeconds,
+      increment: state.p2pMatchIncrement,
+      startActive: false,
+      isMultiplayer: true
+    });
+    renderAll();
+  },
+
+  onChannelOpen({ roomCode }) {
+    if (roomCode) {
+      state.p2pRoomCode = roomCode;
+    }
+    multiplayer.send({
+      type: 'HELLO',
+      nickname: getPlayerNickname()
+    });
+  },
+
+  onMessage(pkt) {
+    handleMultiplayerPacket(pkt);
+  },
+
+  onPeerDisconnected() {
+    handleRemotePeerDisconnected();
+  },
+
+  onError({ message }) {
+    state.p2pCreatingRoom = false;
+    state.p2pJoining = false;
+    state.p2pHostingWaiting = false;
+    state.p2pConnected = false;
+    state.p2pSessionActive = false;
+    state.p2pLobbyErrorMsg =
+      message || 'Room not found or full — check the 4-character code.';
+    renderAll();
+  }
+});
+
+function teardownP2PSession({ notifyPeer = true } = {}) {
+  clearP2PInfoAlertTimer();
+  if (notifyPeer && state.p2pConnected) {
+    multiplayer.send({ type: 'LEAVE' });
+  }
+  multiplayer.disconnect({ silent: true });
+
+  state.p2pConnected = false;
+  state.p2pHostingWaiting = false;
+  state.p2pCreatingRoom = false;
+  state.p2pJoining = false;
+  state.p2pSessionActive = false;
+  state.p2pRole = null;
+  state.p2pRoomCode = null;
+  state.p2pLobbyErrorMsg = '';
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  state.rematchOfferSent = false;
+  state.rematchOfferReceived = false;
+  state.p2pAlert = null;
+}
+
+function switchSetupMode(mode, { openSetupTab = false } = {}) {
+  const nextMode = mode === 'p2p' ? 'p2p' : 'ai';
+  state.setupMode = nextMode;
+  state.p2pLobbyErrorMsg = '';
+
+  if (openSetupTab && state.activeTab !== 'setup') {
+    switchTab('setup');
+    return;
+  }
+
+  // Update idle preview clocks & player card when no match has started yet
+  if (!state.matchActive && state.moveRecords.length === 0 && !state.isSampleGame) {
+    if (nextMode === 'ai' && !state.p2pHostingWaiting && !state.p2pConnected) {
+      state.isMultiplayer = false;
+      const side = state.setupSide === 'b' ? 'b' : 'w';
+      state.playerColor = side;
+      state.orientation = side;
+      state.unlimitedTime = state.setupSeconds <= 0;
+      state.initialTimeMs = state.setupSeconds * 1000;
+      state.incrementMs = state.setupSeconds > 0 ? state.setupIncrement * 1000 : 0;
+      state.clocksMs = { w: state.setupSeconds * 1000, b: state.setupSeconds * 1000 };
+    } else if (nextMode === 'p2p' && !state.p2pConnected) {
+      const side = state.p2pSetupSide === 'b' ? 'b' : 'w';
+      state.playerColor = side;
+      state.orientation = side;
+      state.unlimitedTime = state.p2pSetupSeconds <= 0;
+      state.initialTimeMs = state.p2pSetupSeconds * 1000;
+      state.incrementMs = state.p2pSetupSeconds > 0 ? state.p2pSetupIncrement * 1000 : 0;
+      state.clocksMs = { w: state.p2pSetupSeconds * 1000, b: state.p2pSetupSeconds * 1000 };
+    }
+  }
+
+  renderAll();
+}
+
+async function handleCreateRoom() {
+  if (state.p2pCreatingRoom || state.p2pJoining) return;
+  audio.ensureContext();
+  if (state.p2pConnected) {
+    multiplayer.send({ type: 'LEAVE' });
+  }
+  clearP2PInfoAlertTimer();
+
+  state.p2pLobbyErrorMsg = '';
+  state.p2pAlert = null;
+  state.p2pCreatingRoom = true;
+  state.p2pJoining = false;
+  state.p2pHostingWaiting = false;
+  state.p2pConnected = false;
+  state.p2pSessionActive = false;
+  state.p2pRole = 'host';
+  state.p2pRoomCode = null;
+
+  state.p2pMatchSeconds = state.p2pSetupSeconds;
+  state.p2pMatchIncrement = state.p2pSetupIncrement;
+  state.p2pMatchTimeLabel = state.p2pSetupTimeLabel;
+
+  renderAll();
+  await multiplayer.createRoom();
+}
+
+async function handleCopyRoomCode() {
+  const code = state.p2pRoomCode;
+  if (!code) return;
+
+  let copied = false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(code);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+
+  if (!copied && typeof document !== 'undefined') {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+
+  if (dom.copyCodeBtnText) {
+    dom.copyCodeBtnText.textContent = copied ? 'Copied!' : code;
+    if (copyCodeFeedbackTimerId !== null) {
+      clearTimeout(copyCodeFeedbackTimerId);
+    }
+    copyCodeFeedbackTimerId = setTimeout(() => {
+      copyCodeFeedbackTimerId = null;
+      if (dom.copyCodeBtnText) {
+        dom.copyCodeBtnText.textContent = 'Copy Code';
+      }
+    }, 1800);
+  }
+}
+
+async function handleJoinRoom() {
+  if (state.p2pJoining || state.p2pCreatingRoom) return;
+  audio.ensureContext();
+
+  const code = normalizeRoomCode(dom.p2pJoinCodeInput.value);
+  dom.p2pJoinCodeInput.value = code;
+  if (code.length !== 4) {
+    state.p2pLobbyErrorMsg = 'Please enter a valid 4-character room code.';
+    renderP2PLobby();
+    return;
+  }
+
+  if (state.p2pConnected) {
+    multiplayer.send({ type: 'LEAVE' });
+  }
+  clearP2PInfoAlertTimer();
+
+  state.p2pLobbyErrorMsg = '';
+  state.p2pAlert = null;
+  state.p2pJoining = true;
+  state.p2pCreatingRoom = false;
+  state.p2pHostingWaiting = false;
+  state.p2pConnected = false;
+  state.p2pSessionActive = false;
+  state.p2pRole = 'guest';
+  state.p2pRoomCode = code;
+
+  renderAll();
+  await multiplayer.joinRoom(code);
+}
+
+function handleLeaveP2PRoom() {
+  const wasInLiveMatch = state.isMultiplayer && state.matchActive && !state.gameOver;
+  teardownP2PSession({ notifyPeer: true });
+
+  if (wasInLiveMatch) {
+    state.matchActive = false;
+    if (state.drag && state.drag.active) {
+      releaseActiveDragState();
+    }
+    clearPremove(false);
+    stopClockLoop();
+    state.gameOver = {
+      outcome: 'loss',
+      winner: state.playerColor === 'w' ? 'b' : 'w',
+      badge: 'LEFT ROOM',
+      title: 'Left Multiplayer Room',
+      subtitle: 'You left the 1v1 online room'
+    };
+  } else if (!state.matchActive && state.moveRecords.length === 0) {
+    state.isMultiplayer = false;
+  }
+
+  renderAll();
+  syncGameOverModalButtons();
+}
+
+function startMultiplayerMatch({ myColor, seconds, increment, timeLabel }) {
+  clearP2PInfoAlertTimer();
+  state.isMultiplayer = true;
+  state.p2pConnected = true;
+  state.p2pHostingWaiting = false;
+  state.p2pCreatingRoom = false;
+  state.p2pJoining = false;
+  state.p2pSessionActive = true;
+  state.p2pLobbyErrorMsg = '';
+
+  state.p2pMatchSeconds = seconds;
+  state.p2pMatchIncrement = increment;
+  state.p2pMatchTimeLabel = timeLabel || '1v1 Match';
+
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  state.rematchOfferSent = false;
+  state.rematchOfferReceived = false;
+  state.p2pAlert = null;
+
+  resetBoardState({
+    playerColor: myColor,
+    level: state.setupLevel,
+    seconds,
+    increment,
+    startActive: true,
+    isMultiplayer: true
+  });
+
+  switchTab('play');
+  audio.playGameStart();
+
+  if (!state.unlimitedTime) {
+    startClockLoop();
+  }
+
+  renderAll();
+}
+
+function executeMultiplayerRematch() {
+  const swappedColor = state.playerColor === 'w' ? 'b' : 'w';
+  startMultiplayerMatch({
+    myColor: swappedColor,
+    seconds: state.p2pMatchSeconds,
+    increment: state.p2pMatchIncrement,
+    timeLabel: state.p2pMatchTimeLabel
+  });
+}
+
+function concludeDrawByAgreement() {
+  clearP2PInfoAlertTimer();
+  state.matchActive = false;
+  state.aiThinking = false;
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+    state.p2pAlert = null;
+  }
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
+  clearPremove(false);
+  stopClockLoop();
+  engine.abortActiveTasks();
+
+  state.gameOver = {
+    outcome: 'draw',
+    winner: null,
+    badge: 'DRAW AGREED',
+    title: 'Draw by Agreement',
+    subtitle: `${getPlayerNickname()} & ${getOpponentNickname()} agreed to a draw`
+  };
+  audio.playGameOver('draw');
+  renderAll();
+  showGameOverModal();
+}
+
+function handleOfferDrawClick() {
+  if (!state.isMultiplayer || !state.p2pConnected || !state.matchActive || state.gameOver) {
+    return;
+  }
+  if (state.drawOfferReceived) {
+    respondToDrawOffer(true);
+    return;
+  }
+  if (state.drawOfferSent) return;
+
+  state.drawOfferSent = true;
+  multiplayer.send({ type: 'DRAW_OFFER' });
+  renderAll();
+}
+
+function respondToDrawOffer(accepted) {
+  if (!state.isMultiplayer || !state.drawOfferReceived) return;
+  state.drawOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+    state.p2pAlert = null;
+  }
+
+  if (accepted) {
+    multiplayer.send({ type: 'DRAW_ACCEPT' });
+    concludeDrawByAgreement();
+  } else {
+    multiplayer.send({ type: 'DRAW_DECLINE' });
+    renderAll();
+  }
+}
+
+function handleRematchClick() {
+  if (!state.isMultiplayer || !state.p2pConnected || !state.gameOver) return;
+  if (state.rematchOfferReceived) {
+    respondToRematchOffer(true);
+    return;
+  }
+  if (state.rematchOfferSent) return;
+
+  state.rematchOfferSent = true;
+  multiplayer.send({ type: 'REMATCH_OFFER' });
+  renderAll();
+  syncGameOverModalButtons();
+}
+
+function respondToRematchOffer(accepted) {
+  if (!state.isMultiplayer || !state.rematchOfferReceived) return;
+  state.rematchOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'rematch-offer') {
+    state.p2pAlert = null;
+  }
+
+  if (accepted) {
+    multiplayer.send({ type: 'REMATCH_ACCEPT' });
+    executeMultiplayerRematch();
+  } else {
+    multiplayer.send({ type: 'REMATCH_DECLINE' });
+    renderAll();
+    syncGameOverModalButtons();
+  }
+}
+
+function handleP2PAlertAction(accepted) {
+  if (!state.p2pAlert) return;
+  if (state.p2pAlert.type === 'draw-offer') {
+    respondToDrawOffer(accepted);
+  } else if (state.p2pAlert.type === 'rematch-offer') {
+    respondToRematchOffer(accepted);
+  } else {
+    clearP2PInfoAlertTimer();
+    state.p2pAlert = null;
+    renderP2PAlertBar();
+  }
+}
+
+function handleRemotePeerDisconnected() {
+  if (!state.p2pConnected && !state.p2pSessionActive) return;
+  clearP2PInfoAlertTimer();
+
+  const oppName = getOpponentNickname();
+  state.p2pConnected = false;
+  state.p2pHostingWaiting = false;
+  state.p2pCreatingRoom = false;
+  state.p2pJoining = false;
+  state.p2pSessionActive = false;
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  state.rematchOfferSent = false;
+  state.rematchOfferReceived = false;
+  state.p2pAlert = {
+    type: 'disconnect',
+    text: `Opponent disconnected (${oppName} left the room)`
+  };
+
+  if (state.isMultiplayer && state.matchActive && !state.gameOver) {
+    state.matchActive = false;
+    state.aiThinking = false;
+    if (state.drag && state.drag.active) {
+      releaseActiveDragState();
+    }
+    clearPremove(false);
+    stopClockLoop();
+
+    const nick = getPlayerNickname();
+    const winLabel = state.playerColor === 'w' ? 'White' : 'Black';
+    state.gameOver = {
+      outcome: 'win',
+      winner: state.playerColor,
+      badge: 'DISCONNECTED',
+      title: 'Opponent Disconnected',
+      subtitle: `${oppName} disconnected — ${nick} (${winLabel}) wins`
+    };
+    audio.playGameOver('win');
+    renderAll();
+    showGameOverModal();
+    return;
+  }
+
+  renderAll();
+  syncGameOverModalButtons();
+}
+
+function handleMultiplayerPacket(pkt) {
+  if (!pkt || typeof pkt !== 'object') return;
+
+  switch (pkt.type) {
+    case 'HELLO': {
+      if (typeof pkt.nickname === 'string' && pkt.nickname.trim()) {
+        state.opponentNickname = pkt.nickname.trim().slice(0, 18);
+      }
+      if (state.p2pRole === 'host' && !state.p2pSessionActive) {
+        const hostColor =
+          state.p2pSetupSide === 'random'
+            ? Math.random() < 0.5
+              ? 'w'
+              : 'b'
+            : state.p2pSetupSide;
+        const guestColor = hostColor === 'w' ? 'b' : 'w';
+
+        multiplayer.send({
+          type: 'HELLO',
+          nickname: getPlayerNickname()
+        });
+        multiplayer.send({
+          type: 'MATCH_START',
+          hostColor,
+          guestColor,
+          hostNickname: getPlayerNickname(),
+          seconds: state.p2pMatchSeconds,
+          increment: state.p2pMatchIncrement,
+          timeLabel: state.p2pMatchTimeLabel
+        });
+
+        startMultiplayerMatch({
+          myColor: hostColor,
+          seconds: state.p2pMatchSeconds,
+          increment: state.p2pMatchIncrement,
+          timeLabel: state.p2pMatchTimeLabel
+        });
+      } else {
+        renderPlayerCards();
+        renderP2PLobby();
+        if (state.activeTab === 'analysis') {
+          renderAnalysisPanel();
+        }
+      }
+      break;
+    }
+
+    case 'MATCH_START': {
+      if (typeof pkt.hostNickname === 'string' && pkt.hostNickname.trim()) {
+        state.opponentNickname = pkt.hostNickname.trim().slice(0, 18);
+      }
+      const myColor = pkt.guestColor === 'w' ? 'w' : 'b';
+      const seconds = typeof pkt.seconds === 'number' ? pkt.seconds : 600;
+      const increment = typeof pkt.increment === 'number' ? pkt.increment : 0;
+      const timeLabel = pkt.timeLabel || '1v1 Match';
+      startMultiplayerMatch({ myColor, seconds, increment, timeLabel });
+      break;
+    }
+
+    case 'MOVE': {
+      if (!state.isMultiplayer || !state.matchActive || state.gameOver) return;
+      if (state.chess.turn() === state.playerColor) return;
+      commitMove({
+        from: pkt.from,
+        to: pkt.to,
+        promotion: pkt.promotion || undefined,
+        isRemote: true,
+        syncClocks: {
+          w: pkt.whiteTimeMs,
+          b: pkt.blackTimeMs
+        }
+      });
+      break;
+    }
+
+    case 'TIMEOUT': {
+      if (!state.isMultiplayer || !state.matchActive || state.gameOver) return;
+      const flaggedColor = pkt.flaggedColor === 'w' ? 'w' : 'b';
+      handleFlagTimeout(flaggedColor, { isRemote: true });
+      break;
+    }
+
+    case 'RESIGN': {
+      if (!state.isMultiplayer || !state.matchActive || state.gameOver) return;
+      const resignedColor =
+        pkt.color === 'w' || pkt.color === 'b'
+          ? pkt.color
+          : state.playerColor === 'w'
+            ? 'b'
+            : 'w';
+      handleResign({ isRemote: true, resignedColor });
+      break;
+    }
+
+    case 'DRAW_OFFER': {
+      if (!state.isMultiplayer || !state.matchActive || state.gameOver) return;
+      if (state.drawOfferSent) {
+        multiplayer.send({ type: 'DRAW_ACCEPT' });
+        concludeDrawByAgreement();
+        return;
+      }
+      clearP2PInfoAlertTimer();
+      state.drawOfferReceived = true;
+      state.p2pAlert = {
+        type: 'draw-offer',
+        text: `${getOpponentNickname()} offered a draw`
+      };
+      audio.playPremoveQueue();
+      renderAll();
+      break;
+    }
+
+    case 'DRAW_ACCEPT': {
+      if (!state.isMultiplayer || !state.matchActive || state.gameOver) return;
+      concludeDrawByAgreement();
+      break;
+    }
+
+    case 'DRAW_DECLINE': {
+      state.drawOfferSent = false;
+      showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the draw offer`);
+      renderLiveHeader();
+      break;
+    }
+
+    case 'REMATCH_OFFER': {
+      if (!state.isMultiplayer || !state.p2pConnected) return;
+      if (state.rematchOfferSent) {
+        multiplayer.send({ type: 'REMATCH_ACCEPT' });
+        executeMultiplayerRematch();
+        return;
+      }
+      clearP2PInfoAlertTimer();
+      state.rematchOfferReceived = true;
+      state.p2pAlert = {
+        type: 'rematch-offer',
+        text: `${getOpponentNickname()} wants a rematch (colors swap)!`
+      };
+      audio.playPremoveQueue();
+      renderAll();
+      syncGameOverModalButtons();
+      break;
+    }
+
+    case 'REMATCH_ACCEPT': {
+      if (!state.isMultiplayer || !state.p2pConnected) return;
+      executeMultiplayerRematch();
+      break;
+    }
+
+    case 'REMATCH_DECLINE': {
+      state.rematchOfferSent = false;
+      showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the rematch`);
+      renderLiveHeader();
+      syncGameOverModalButtons();
+      break;
+    }
+
+    case 'LEAVE': {
+      multiplayer.disconnect({ silent: true });
+      handleRemotePeerDisconnected();
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+/* ==========================================================================
    Match Initialization & Reset
    ========================================================================== */
 
@@ -781,13 +1492,18 @@ function resetBoardState({
   level = 4,
   seconds = 600,
   increment = 0,
-  startActive = true
+  startActive = true,
+  isMultiplayer = false
 } = {}) {
   matchGeneration++;
   engine.abortActiveTasks();
   stopClockLoop();
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
 
   state.chess = new Chess();
+  state.isMultiplayer = isMultiplayer;
   state.playerColor = playerColor;
   state.orientation = playerColor;
   state.difficultyLevel = level;
@@ -814,17 +1530,30 @@ function resetBoardState({
   state.aiThinking = false;
   state.liveEvalCache = { whiteCp: 20, whiteMate: null };
 
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  state.rematchOfferSent = false;
+  state.rematchOfferReceived = false;
+
   state.analysisRunning = false;
   state.analysisResult = null;
 
   dom.promotionModal.classList.add('hidden');
   dom.gameoverOverlay.classList.add('hidden');
 
-  engine.startNewGame().catch(() => {});
+  if (!isMultiplayer) {
+    engine.startNewGame().catch(() => {});
+  }
 }
 
 function startNewMatchFromSetup() {
   audio.ensureContext();
+  if (state.p2pConnected || state.p2pHostingWaiting || state.p2pCreatingRoom || state.p2pJoining) {
+    teardownP2PSession({ notifyPeer: true });
+  }
+  state.setupMode = 'ai';
+  state.p2pAlert = null;
+
   const chosenSide =
     state.setupSide === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : state.setupSide;
 
@@ -833,7 +1562,8 @@ function startNewMatchFromSetup() {
     level: state.setupLevel,
     seconds: state.setupSeconds,
     increment: state.setupIncrement,
-    startActive: true
+    startActive: true,
+    isMultiplayer: false
   });
 
   switchTab('play');
@@ -859,8 +1589,9 @@ function canUserMoveNow() {
   if (state.gameOver || state.promotionPending || state.aiThinking) return false;
   if (state.viewPly !== state.positions.length - 1) return false;
 
-  // Allow seamless instant move from initial setup board if White pieces are dragged directly
+  // Allow seamless instant move from initial Stockfish setup board if White pieces are dragged directly
   if (!state.matchActive && state.moveRecords.length === 0) {
+    if (state.setupMode !== 'ai' || state.isMultiplayer) return false;
     return state.chess.turn() === 'w' && state.setupSide !== 'b';
   }
   return state.matchActive && state.chess.turn() === state.playerColor;
@@ -1045,6 +1776,8 @@ function rebuildVirtualPremoveState() {
         const hRook = virtualMap.get(rookHSq);
         if (hRook && hRook.color === state.playerColor && hRook.type === 'r') {
           virtualMap.delete(rookHSq);
+          highlightedSquares.add(rookHSq);
+          highlightedSquares.add(`f${homeRank}`);
           virtualMap.set(`f${homeRank}`, {
             color: state.playerColor,
             type: 'r',
@@ -1055,6 +1788,8 @@ function rebuildVirtualPremoveState() {
         const aRook = virtualMap.get(rookASq);
         if (aRook && aRook.color === state.playerColor && aRook.type === 'r') {
           virtualMap.delete(rookASq);
+          highlightedSquares.add(rookASq);
+          highlightedSquares.add(`d${homeRank}`);
           virtualMap.set(`d${homeRank}`, {
             color: state.playerColor,
             type: 'r',
@@ -1223,7 +1958,14 @@ function queuePremove(fromSq, toSq) {
   return true;
 }
 
-function commitMove({ from, to, promotion, isPremove = false }) {
+function commitMove({
+  from,
+  to,
+  promotion,
+  isPremove = false,
+  isRemote = false,
+  syncClocks = null
+}) {
   const fenBefore = state.chess.fen();
   let moveObj;
   try {
@@ -1232,6 +1974,10 @@ function commitMove({ from, to, promotion, isPremove = false }) {
     return null;
   }
   if (!moveObj) return null;
+
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
 
   const ply = state.moveRecords.length + 1;
   const snapshot = createPositionSnapshot(state.chess, ply, {
@@ -1263,11 +2009,51 @@ function commitMove({ from, to, promotion, isPremove = false }) {
   state.premoveTargets = [];
   state.analysisResult = null; // Invalidate stale review if new moves occurred
 
+  // Playing a move implicitly clears any pending draw offer on both clients
+  if (state.drawOfferSent || state.drawOfferReceived) {
+    state.drawOfferSent = false;
+    state.drawOfferReceived = false;
+    if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+      state.p2pAlert = null;
+    }
+  }
+
   const over = state.chess.isGameOver();
 
-  // Apply Fischer increment (e.g. +10s in 15+10 Rapid) on completed move
-  if (state.matchActive && !state.unlimitedTime && !over && state.incrementMs > 0) {
-    state.clocksMs[moveObj.color] += state.incrementMs;
+  if (isRemote && syncClocks && !state.unlimitedTime) {
+    if (typeof syncClocks.w === 'number' && Number.isFinite(syncClocks.w)) {
+      state.clocksMs.w = Math.max(0, syncClocks.w);
+    }
+    if (typeof syncClocks.b === 'number' && Number.isFinite(syncClocks.b)) {
+      state.clocksMs.b = Math.max(0, syncClocks.b);
+    }
+    lastClockTickPerf = performance.now();
+  } else if (state.matchActive && !state.unlimitedTime) {
+    const nowPerf = performance.now();
+    if (!isPremove && lastClockTickPerf > 0) {
+      const fractionalDt = Math.max(0, nowPerf - lastClockTickPerf);
+      state.clocksMs[moveObj.color] = Math.max(0, state.clocksMs[moveObj.color] - fractionalDt);
+    }
+    lastClockTickPerf = nowPerf;
+    if (!over && state.incrementMs > 0) {
+      // Apply Fischer increment (e.g. +10s in 15+10 Rapid) on completed local move
+      state.clocksMs[moveObj.color] += state.incrementMs;
+    }
+  }
+
+  // Broadcast local move (including auto-executed premoves!) to 1v1 peer with synced clocks
+  if (state.isMultiplayer && !isRemote && state.p2pConnected) {
+    multiplayer.send({
+      type: 'MOVE',
+      from: moveObj.from,
+      to: moveObj.to,
+      promotion: moveObj.promotion || undefined,
+      fen: snapshot.fen,
+      san: moveObj.san,
+      ply,
+      whiteTimeMs: Math.max(0, Math.round(state.clocksMs.w)),
+      blackTimeMs: Math.max(0, Math.round(state.clocksMs.b))
+    });
   }
 
   audio.playForMove(moveObj, {
@@ -1281,7 +2067,7 @@ function commitMove({ from, to, promotion, isPremove = false }) {
     rebuildVirtualPremoveState();
     concludeGameFromBoardRules();
   } else {
-    // If the bot just completed its move and the player has queued pre-move(s),
+    // If the opponent (bot or 1v1 friend) just completed their move and the player has queued pre-move(s),
     // dequeue ONLY the first pre-move (shift) and validate against the real chess.js board!
     if (
       state.matchActive &&
@@ -1304,7 +2090,8 @@ function commitMove({ from, to, promotion, isPremove = false }) {
           from: nextPremove.from,
           to: nextPremove.to,
           promotion: needsPromo ? nextPremove.promotion || 'q' : undefined,
-          isPremove: true
+          isPremove: true,
+          isRemote: false
         });
         return moveObj;
       }
@@ -1318,10 +2105,10 @@ function commitMove({ from, to, promotion, isPremove = false }) {
     // Keep virtual board state synchronized with current state.chess + any remaining premoveQueue
     rebuildVirtualPremoveState();
 
-    if (state.showLiveEval && state.chess.turn() === state.playerColor) {
+    if (!state.isMultiplayer && state.showLiveEval && state.chess.turn() === state.playerColor) {
       updateOptionalLiveEval();
     }
-    if (state.matchActive && state.chess.turn() !== state.playerColor) {
+    if (state.matchActive && !state.isMultiplayer && state.chess.turn() !== state.playerColor) {
       triggerAiTurn();
     }
   }
@@ -1469,11 +2256,20 @@ async function updateOptionalLiveEval() {
 function concludeGameFromBoardRules() {
   state.matchActive = false;
   state.aiThinking = false;
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+    state.p2pAlert = null;
+  }
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
   clearPremove(false);
   stopClockLoop();
   engine.abortActiveTasks();
 
   const nick = getPlayerNickname();
+  const oppName = getOpponentDisplayName();
   const c = state.chess;
   let winner = null;
   let title = 'Game Drawn';
@@ -1485,10 +2281,10 @@ function concludeGameFromBoardRules() {
     const winnerLabel = winner === 'w' ? 'White' : 'Black';
     const playerWon = winner === state.playerColor;
     badge = playerWon ? 'VICTORY' : 'CHECKMATE';
-    title = playerWon ? `${nick} Wins!` : 'Checkmate';
+    title = playerWon ? `${nick} Wins!` : state.isMultiplayer ? `${oppName} Wins!` : 'Checkmate';
     subtitle = playerWon
       ? `${nick} (${winnerLabel}) wins by checkmate`
-      : `Stockfish Lv. ${state.difficultyLevel} (${winnerLabel}) wins by checkmate`;
+      : `${oppName} (${winnerLabel}) wins by checkmate`;
   } else if (c.isStalemate()) {
     title = 'Stalemate';
     subtitle = 'Game drawn by stalemate';
@@ -1517,14 +2313,33 @@ function concludeGameFromBoardRules() {
   showGameOverModal();
 }
 
-function handleFlagTimeout(flaggedColor) {
+function handleFlagTimeout(flaggedColor, { isRemote = false } = {}) {
+  if (!state.matchActive || state.gameOver) return;
+
+  if (state.isMultiplayer && !isRemote && state.p2pConnected) {
+    multiplayer.send({
+      type: 'TIMEOUT',
+      flaggedColor
+    });
+  }
+
+  state.clocksMs[flaggedColor] = 0;
   state.matchActive = false;
   state.aiThinking = false;
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+    state.p2pAlert = null;
+  }
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
   clearPremove(false);
   stopClockLoop();
   engine.abortActiveTasks();
 
   const nick = getPlayerNickname();
+  const oppName = getOpponentDisplayName();
   const otherColor = flaggedColor === 'w' ? 'b' : 'w';
   const otherLabel = otherColor === 'w' ? 'White' : 'Black';
   const flaggedLabel = flaggedColor === 'w' ? 'White' : 'Black';
@@ -1548,10 +2363,16 @@ function handleFlagTimeout(flaggedColor) {
       outcome: playerWon ? 'win' : 'loss',
       winner: otherColor,
       badge: 'TIME OUT',
-      title: playerWon ? `${nick} Won on Time!` : 'Time Out',
+      title: playerWon
+        ? `${nick} Won on Time!`
+        : state.isMultiplayer
+          ? `${oppName} Won on Time!`
+          : 'Time Out',
       subtitle: playerWon
-        ? `${nick} (${otherLabel}) wins on time`
-        : `${nick} flagged — Stockfish Lv. ${state.difficultyLevel} wins on time`
+        ? state.isMultiplayer
+          ? `${oppName} flagged — ${nick} (${otherLabel}) wins on time`
+          : `${nick} (${otherLabel}) wins on time`
+        : `${nick} flagged — ${oppName} wins on time`
     };
     audio.playGameOver(playerWon ? 'win' : 'loss');
   }
@@ -1560,28 +2381,76 @@ function handleFlagTimeout(flaggedColor) {
   showGameOverModal();
 }
 
-function handleResign() {
+function handleResign({ isRemote = false, resignedColor = null } = {}) {
   if (!state.matchActive || state.gameOver) return;
+
+  const loserColor = isRemote
+    ? resignedColor || (state.playerColor === 'w' ? 'b' : 'w')
+    : state.playerColor;
+  const winnerColor = loserColor === 'w' ? 'b' : 'w';
+  const winnerLabel = winnerColor === 'w' ? 'White' : 'Black';
+  const playerWon = winnerColor === state.playerColor;
+
+  if (state.isMultiplayer && !isRemote && state.p2pConnected) {
+    multiplayer.send({
+      type: 'RESIGN',
+      color: state.playerColor
+    });
+  }
+
   state.matchActive = false;
   state.aiThinking = false;
+  state.drawOfferSent = false;
+  state.drawOfferReceived = false;
+  if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
+    state.p2pAlert = null;
+  }
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
   clearPremove(false);
   stopClockLoop();
   engine.abortActiveTasks();
 
   const nick = getPlayerNickname();
-  const aiColor = state.playerColor === 'w' ? 'b' : 'w';
-  const aiLabel = aiColor === 'w' ? 'White' : 'Black';
+  const oppName = getOpponentDisplayName();
 
-  state.gameOver = {
-    outcome: 'loss',
-    winner: aiColor,
-    badge: 'RESIGNATION',
-    title: `${nick} Resigned`,
-    subtitle: `Stockfish Lv. ${state.difficultyLevel} (${aiLabel}) wins by resignation`
-  };
-  audio.playGameOver('loss');
+  if (playerWon) {
+    state.gameOver = {
+      outcome: 'win',
+      winner: winnerColor,
+      badge: 'VICTORY',
+      title: `${oppName} Resigned!`,
+      subtitle: `${nick} (${winnerLabel}) wins by resignation`
+    };
+    audio.playGameOver('win');
+  } else {
+    state.gameOver = {
+      outcome: 'loss',
+      winner: winnerColor,
+      badge: 'RESIGNATION',
+      title: `${nick} Resigned`,
+      subtitle: `${oppName} (${winnerLabel}) wins by resignation`
+    };
+    audio.playGameOver('loss');
+  }
+
   renderAll();
   showGameOverModal();
+}
+
+function syncGameOverModalButtons() {
+  if (!dom.btnGameoverRematch) return;
+  const canRematch = Boolean(state.isMultiplayer && state.gameOver && state.p2pConnected);
+  dom.btnGameoverRematch.classList.toggle('hidden', !canRematch);
+  if (canRematch) {
+    dom.btnGameoverRematch.disabled = state.rematchOfferSent;
+    dom.btnGameoverRematch.textContent = state.rematchOfferReceived
+      ? '✓ Accept Rematch (Swap Colors)'
+      : state.rematchOfferSent
+        ? 'Rematch Sent...'
+        : '↻ Rematch (Swap Colors)';
+  }
 }
 
 function showGameOverModal() {
@@ -1590,6 +2459,7 @@ function showGameOverModal() {
   dom.gameoverTitle.textContent = state.gameOver.title;
   dom.gameoverSubtitle.textContent = state.gameOver.subtitle;
   dom.btnGameoverAnalyze.disabled = state.moveRecords.length === 0;
+  syncGameOverModalButtons();
   dom.gameoverOverlay.classList.remove('hidden');
 }
 
@@ -1598,9 +2468,17 @@ function showGameOverModal() {
    ========================================================================== */
 
 async function launchGameReview() {
+  // Fair-play guard: during an active 1v1 multiplayer match, wait until match concludes
+  if (state.isMultiplayer && state.matchActive && !state.gameOver) {
+    showTemporaryP2PInfoAlert(
+      'Finish the live 1v1 match first to unlock Coach Levy Game Review!'
+    );
+    return;
+  }
+
   dom.gameoverOverlay.classList.add('hidden');
 
-  // If match is still actively running, end clocks/live play cleanly so review can inspect freely
+  // If Stockfish match is still actively running, end clocks/live play cleanly so review can inspect freely
   if (state.matchActive && !state.gameOver) {
     state.matchActive = false;
     state.aiThinking = false;
@@ -1676,11 +2554,16 @@ async function launchGameReview() {
 
 function loadSampleOperaGame() {
   audio.ensureContext();
+  if (state.p2pConnected || state.p2pHostingWaiting || state.p2pCreatingRoom || state.p2pJoining) {
+    teardownP2PSession({ notifyPeer: true });
+  }
+  state.p2pAlert = null;
   resetBoardState({
     playerColor: 'w',
     level: 8,
     seconds: 0,
-    startActive: false
+    startActive: false,
+    isMultiplayer: false
   });
   state.isSampleGame = true;
 
@@ -1732,6 +2615,9 @@ function setViewPly(targetPly, playSound = false) {
   if (clamped === state.viewPly) return;
 
   const movingForwardOne = clamped === state.viewPly + 1;
+  if (state.drag && state.drag.active) {
+    releaseActiveDragState();
+  }
   state.viewPly = clamped;
   state.selectedSquare = null;
   state.legalTargetsFromSelected = [];
@@ -1876,6 +2762,19 @@ function syncBoardInteractiveHighlights() {
     return;
   }
 
+  const interactive = canUserMoveNow();
+  const canPremove = canUserQueuePremoveNow();
+  const shouldShowVirtual = Boolean(canPremove && state.premoveQueue.length > 0);
+  if (
+    !shouldShowVirtual &&
+    dom.board.querySelector(
+      '.piece-premove-preview, .piece-premove-origin-ghost, .sq-premove-ring, .sq-premove-badge'
+    )
+  ) {
+    renderBoard();
+    return;
+  }
+
   const legalMap = new Map();
   for (const m of state.legalTargetsFromSelected) {
     if (!legalMap.has(m.to)) {
@@ -1883,13 +2782,9 @@ function syncBoardInteractiveHighlights() {
     }
   }
 
-  const interactive = canUserMoveNow();
-  const canPremove = canUserQueuePremoveNow();
   const vState = canPremove ? ensureVirtualPremoveState() : null;
   const highlightedPremoveSquares =
-    canPremove && vState && state.premoveQueue.length > 0
-      ? vState.highlightedSquares
-      : null;
+    shouldShowVirtual && vState ? vState.highlightedSquares : null;
   const premoveTargetSet = new Set(state.premoveTargets);
   const activeTurn = state.chess.turn();
 
@@ -2123,11 +3018,13 @@ function renderBoardArrows() {
   if (state.viewPly === 0) {
     const startBest = state.analysisResult.positionEvals[0]?.bestMove;
     if (startBest && startBest.length >= 4) {
+      const accentColor =
+        getComputedStyle(document.body).getPropertyValue('--purple-500').trim() || '#a855f7';
       arrows.push({
         from: startBest.slice(0, 2),
         to: startBest.slice(2, 4),
-        color: '#a855f7',
-        opacity: 0.82,
+        color: accentColor,
+        opacity: 0.84,
         shaftHalf: 8.5
       });
     }
@@ -2660,10 +3557,92 @@ function onWindowPointerUp(e) {
    UI Rendering Functions (Eval Bar, Player Cards, Clocks, Sidebar Panels)
    ========================================================================== */
 
+function renderTopbarModeTabs() {
+  const isP2p = state.setupMode === 'p2p';
+  dom.modeTabAi.classList.toggle('active', !isP2p);
+  dom.modeTabAi.setAttribute('aria-selected', String(!isP2p));
+  dom.modeTabP2p.classList.toggle('active', isP2p);
+  dom.modeTabP2p.setAttribute('aria-selected', String(isP2p));
+
+  const showLiveDot = Boolean(state.p2pConnected || state.p2pHostingWaiting);
+  dom.p2pLiveDot.classList.toggle('hidden', !showLiveDot);
+
+  dom.setupAiControls.classList.toggle('hidden', isP2p);
+  dom.setupAiFooter.classList.toggle('hidden', isP2p);
+  dom.setupP2pControls.classList.toggle('hidden', !isP2p);
+}
+
+function renderP2PLobby() {
+  const errMsg = state.p2pLobbyErrorMsg || '';
+  dom.p2pLobbyError.textContent = errMsg;
+  dom.p2pLobbyError.classList.toggle('hidden', !errMsg);
+
+  const hasActiveRoom = Boolean(state.p2pHostingWaiting || state.p2pConnected);
+  dom.p2pActiveRoomCard.classList.toggle('hidden', !hasActiveRoom);
+  dom.p2pCreateCard.classList.toggle('hidden', hasActiveRoom);
+  if (dom.p2pOrDivider) {
+    dom.p2pOrDivider.classList.toggle('hidden', hasActiveRoom);
+  }
+  dom.p2pJoinCard.classList.toggle('hidden', hasActiveRoom);
+
+  if (hasActiveRoom) {
+    dom.p2pRoomCodeDisplay.textContent = state.p2pRoomCode || '----';
+    dom.p2pRoomStatusPill.classList.toggle('is-connected', state.p2pConnected);
+    if (state.p2pConnected) {
+      dom.p2pRoomStatusText.textContent = `Connected vs. ${getOpponentNickname()}`;
+      dom.p2pRoomMeta.textContent = `${state.p2pMatchTimeLabel} • Live 1v1 connection active.`;
+      dom.btnLeaveRoom.textContent = 'Leave Room';
+    } else {
+      dom.p2pRoomStatusText.textContent = 'Waiting for friend to enter code...';
+      dom.p2pRoomMeta.textContent = `${state.p2pMatchTimeLabel} • Share this 4-character code with your friend to start immediately.`;
+      dom.btnLeaveRoom.textContent = 'Cancel Room';
+    }
+  }
+
+  const busy = Boolean(state.p2pCreatingRoom || state.p2pJoining);
+  dom.btnCreateRoom.disabled = busy;
+  dom.btnCreateRoom.textContent = state.p2pCreatingRoom ? 'Creating Room...' : 'Create Room';
+
+  dom.btnJoinRoom.disabled = busy;
+  dom.btnJoinRoom.textContent = state.p2pJoining ? 'Joining...' : 'Join';
+  dom.p2pJoinCodeInput.disabled = busy;
+}
+
+function renderP2PAlertBar() {
+  if (!state.p2pAlert) {
+    dom.p2pAlertBar.classList.add('hidden');
+    dom.p2pAlertBar.classList.remove('alert-disconnect');
+    dom.p2pAlertActions.classList.add('hidden');
+    return;
+  }
+
+  const { type, text } = state.p2pAlert;
+  const isOffer = type === 'draw-offer' || type === 'rematch-offer';
+  const isDisconnect = type === 'disconnect';
+
+  dom.p2pAlertBar.classList.remove('hidden');
+  dom.p2pAlertBar.classList.toggle('alert-disconnect', isDisconnect);
+  dom.p2pAlertText.textContent = text;
+
+  if (isOffer) {
+    dom.p2pAlertActions.classList.remove('hidden');
+    dom.btnP2pAlertAccept.classList.remove('hidden');
+    dom.btnP2pAlertAccept.textContent = 'Accept';
+    dom.btnP2pAlertDecline.textContent = 'Decline';
+  } else if (isDisconnect) {
+    dom.p2pAlertActions.classList.remove('hidden');
+    dom.btnP2pAlertAccept.classList.add('hidden');
+    dom.btnP2pAlertDecline.textContent = 'Dismiss';
+  } else {
+    dom.p2pAlertActions.classList.add('hidden');
+  }
+}
+
 function renderEvalBar() {
   const isFlipped = state.orientation === 'b';
   dom.evalBar.classList.toggle('flipped', isFlipped);
 
+  const fairPlayLockEval = state.isMultiplayer && state.matchActive && !state.gameOver;
   let showActive = false;
   let whitePercent = 50;
   let label = '0.0';
@@ -2677,7 +3656,7 @@ function renderEvalBar() {
       label = ev.evalLabel;
       whiteAdvantage = ev.whiteWinProb >= 0.5;
     }
-  } else if (state.activeTab === 'play' && state.showLiveEval) {
+  } else if (state.activeTab === 'play' && state.showLiveEval && !fairPlayLockEval) {
     showActive = true;
     const { whiteCp, whiteMate } = state.liveEvalCache;
     whitePercent = evalToWhiteBarPercent(whiteCp, whiteMate);
@@ -2715,12 +3694,16 @@ function renderPlayerCards() {
 
   const lvlObj =
     DIFFICULTY_LEVELS.find((l) => l.level === state.difficultyLevel) || DIFFICULTY_LEVELS[3];
+  const showFriendOpponent =
+    state.isMultiplayer ||
+    (!state.matchActive && state.moveRecords.length === 0 && state.setupMode === 'p2p');
 
   const describeSide = (color) => {
     if (state.isSampleGame) {
       return color === 'w'
         ? {
             avatar: 'PM',
+            avatarClass: 'avatar-human',
             isAi: false,
             name: 'Paul Morphy',
             badge: 'White',
@@ -2728,24 +3711,62 @@ function renderPlayerCards() {
           }
         : {
             avatar: 'DC',
+            avatarClass: 'avatar-ai',
             isAi: true,
             name: 'Duke & Count',
             badge: 'Paris 1858',
             subtle: true
           };
     }
-    const isAi = color !== state.playerColor;
-    if (isAi) {
+
+    const isOpponent = color !== state.playerColor;
+    if (isOpponent && showFriendOpponent) {
+      const sideLabel = color === 'w' ? 'White' : 'Black';
+      if (state.p2pConnected || (state.isMultiplayer && (state.moveRecords.length > 0 || state.gameOver))) {
+        const oppNick = getOpponentNickname();
+        return {
+          avatar: getAvatarInitialsForName(oppNick),
+          avatarClass: 'avatar-friend',
+          isAi: false,
+          name: oppNick,
+          badge: state.p2pRoomCode ? `${sideLabel} • ${state.p2pRoomCode}` : sideLabel,
+          subtle: false
+        };
+      }
+      if (state.p2pHostingWaiting && state.p2pRoomCode) {
+        return {
+          avatar: '1V1',
+          avatarClass: 'avatar-friend',
+          isAi: false,
+          name: 'Waiting for Friend...',
+          badge: `Code: ${state.p2pRoomCode}`,
+          subtle: false
+        };
+      }
+      return {
+        avatar: '1V1',
+        avatarClass: 'avatar-friend',
+        isAi: false,
+        name: 'Friend (1v1 Online)',
+        badge: 'Online P2P',
+        subtle: false
+      };
+    }
+
+    if (isOpponent) {
       return {
         avatar: 'AI',
+        avatarClass: 'avatar-ai',
         isAi: true,
         name: `Stockfish Lv. ${lvlObj.level}`,
         badge: `~${lvlObj.elo} ELO`,
         subtle: false
       };
     }
+
     return {
       avatar: getPlayerAvatarInitials(),
+      avatarClass: 'avatar-human',
       isAi: false,
       name: getPlayerNickname(),
       badge: color === 'w' ? 'White' : 'Black',
@@ -2757,13 +3778,13 @@ function renderPlayerCards() {
   const botMeta = describeSide(bottomColor);
 
   dom.avatarTop.textContent = topMeta.avatar;
-  dom.avatarTop.className = `player-avatar ${topMeta.isAi ? 'avatar-ai' : 'avatar-human'}`;
+  dom.avatarTop.className = `player-avatar ${topMeta.avatarClass}`;
   dom.nameTop.textContent = topMeta.name;
   dom.badgeTop.textContent = topMeta.badge;
   dom.badgeTop.className = `elo-badge ${topMeta.subtle ? 'badge-subtle' : ''}`;
 
   dom.avatarBottom.textContent = botMeta.avatar;
-  dom.avatarBottom.className = `player-avatar ${botMeta.isAi ? 'avatar-ai' : 'avatar-human'}`;
+  dom.avatarBottom.className = `player-avatar ${botMeta.avatarClass}`;
   dom.nameBottom.textContent = botMeta.name;
   dom.badgeBottom.textContent = botMeta.badge;
   dom.badgeBottom.className = `elo-badge ${botMeta.subtle ? 'badge-subtle' : ''}`;
@@ -2833,10 +3854,20 @@ function renderLiveHeader() {
     dom.liveTurnBadge.textContent = state.gameOver.subtitle;
   } else if (state.aiThinking) {
     dom.liveTurnBadge.textContent = 'Stockfish is calculating...';
+  } else if (state.isMultiplayer && state.matchActive) {
+    const isMyTurn = state.chess.turn() === state.playerColor;
+    const turnColorLabel = state.chess.turn() === 'w' ? 'White' : 'Black';
+    dom.liveTurnBadge.textContent = isMyTurn
+      ? `Your turn (${turnColorLabel})`
+      : `${getOpponentNickname()}'s turn (${turnColorLabel})`;
   } else {
     dom.liveTurnBadge.textContent =
       state.chess.turn() === 'w' ? 'White to move' : 'Black to move';
   }
+
+  // Fair-play guard: disable live engine evaluation toggle during active 1v1 match
+  const fairPlayLockEval = Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+  dom.chkLiveEval.disabled = fairPlayLockEval;
 
   // Multi-premove queued banner
   if (canUserQueuePremoveNow() && state.premoveQueue.length > 0) {
@@ -2854,7 +3885,35 @@ function renderLiveHeader() {
 
   const maxPly = state.positions.length - 1;
   dom.rewindBanner.classList.toggle('hidden', state.viewPly === maxPly);
-  dom.btnAnalyzeLive.disabled = state.moveRecords.length === 0;
+
+  dom.btnAnalyzeLive.disabled =
+    state.moveRecords.length === 0 ||
+    Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+
+  // 1v1 Multiplayer live controls: Offer Draw, Rematch, Resign
+  const showOfferDraw = Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+  dom.btnOfferDraw.classList.toggle('hidden', !showOfferDraw);
+  if (showOfferDraw) {
+    dom.btnOfferDraw.disabled = !state.p2pConnected || state.drawOfferSent;
+    dom.btnOfferDraw.textContent = state.drawOfferReceived
+      ? 'Accept Draw'
+      : state.drawOfferSent
+        ? 'Draw Offered...'
+        : 'Offer Draw';
+  }
+
+  const showLiveRematch = Boolean(state.isMultiplayer && state.gameOver && state.p2pConnected);
+  dom.btnLiveRematch.classList.toggle('hidden', !showLiveRematch);
+  if (showLiveRematch) {
+    dom.btnLiveRematch.disabled = state.rematchOfferSent;
+    dom.btnLiveRematch.textContent = state.rematchOfferReceived
+      ? 'Accept Rematch'
+      : state.rematchOfferSent
+        ? 'Rematch Sent...'
+        : '↻ Rematch';
+  }
+
+  dom.btnResign.classList.toggle('hidden', showLiveRematch);
   dom.btnResign.disabled = !state.matchActive || Boolean(state.gameOver);
 
   dom.btnLiveFirst.disabled = state.viewPly === 0;
@@ -2919,25 +3978,25 @@ function renderAnalysisPanel() {
   dom.btnRevLast.disabled = state.viewPly >= maxPly;
   dom.btnNextKey.disabled = !state.analysisResult;
 
-  // Personalize Accuracy labels & Review header with the player's custom nickname
+  // Personalize Accuracy labels & Review header with custom player/opponent nicknames
   const nick = getPlayerNickname();
-  const aiName = `Stockfish Lv. ${state.difficultyLevel}`;
+  const oppName = getOpponentDisplayName();
   if (state.isSampleGame) {
     dom.accWhiteLabel.textContent = 'Morphy (W)';
     dom.accBlackLabel.textContent = 'Duke & Count (B)';
   } else if (state.playerColor === 'w') {
     dom.accWhiteLabel.textContent = `${nick} (W)`;
-    dom.accBlackLabel.textContent = `${aiName} (B)`;
+    dom.accBlackLabel.textContent = `${oppName} (B)`;
   } else {
-    dom.accWhiteLabel.textContent = `${aiName} (W)`;
+    dom.accWhiteLabel.textContent = `${oppName} (W)`;
     dom.accBlackLabel.textContent = `${nick} (B)`;
   }
 
   const matchHeaderPrefix = state.isSampleGame
     ? 'Morphy vs. Duke & Count'
     : state.playerColor === 'w'
-      ? `${nick} vs. ${aiName}`
-      : `${aiName} vs. ${nick}`;
+      ? `${nick} vs. ${oppName}`
+      : `${oppName} vs. ${nick}`;
 
   if (!state.analysisResult) {
     // Still analyzing
@@ -3029,12 +4088,14 @@ function renderAdvantageGraph(posEvals) {
         <rect x="0" y="${midY}" width="${W}" height="${midY}" />
       </clipPath>
     </defs>
-    <polygon points="${areaWhitePts}" fill="rgba(248, 250, 252, 0.85)" clip-path="url(#clip-white-adv)" />
+    <polygon points="${areaWhitePts}" fill="rgba(248, 250, 252, 0.82)" clip-path="url(#clip-white-adv)" />
     <polygon points="${areaBlackPts}" fill="var(--purple-subtle)" clip-path="url(#clip-black-adv)" />
-    <line x1="0" y1="${midY}" x2="${W}" y2="${midY}" stroke="rgba(255,255,255,0.22)" stroke-width="1" stroke-dasharray="3,3" />
+    <line x1="0" y1="${midY}" x2="${W}" y2="${midY}" stroke="rgba(255,255,255,0.24)" stroke-width="1" stroke-dasharray="3,3" />
+    <polyline points="${linePts}" fill="none" stroke="rgba(0,0,0,0.55)" stroke-width="3.2" />
     <polyline points="${linePts}" fill="none" stroke="var(--purple-500)" stroke-width="1.8" />
+    <line x1="${curX}" y1="0" x2="${curX}" y2="${H}" stroke="rgba(0,0,0,0.62)" stroke-width="3.2" />
     <line x1="${curX}" y1="0" x2="${curX}" y2="${H}" stroke="var(--purple-400)" stroke-width="1.5" />
-    <circle cx="${curX}" cy="${curY}" r="3.8" fill="var(--purple-600)" stroke="#ffffff" stroke-width="1.5" />
+    <circle cx="${curX}" cy="${curY}" r="4" fill="var(--graph-dot-fill)" stroke="var(--graph-dot-stroke)" stroke-width="1.6" />
   `;
 }
 
@@ -3315,6 +4376,14 @@ function updateMuteUi() {
 }
 
 function bindUiControls() {
+  // Top Navigation Bar Mode Tabs (Play vs Stockfish / Play with Friend)
+  dom.modeTabAi.addEventListener('click', () =>
+    switchSetupMode('ai', { openSetupTab: true })
+  );
+  dom.modeTabP2p.addEventListener('click', () =>
+    switchSetupMode('p2p', { openSetupTab: true })
+  );
+
   // Topbar Theme Popover switcher
   dom.btnTheme.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3333,11 +4402,14 @@ function bindUiControls() {
     }
   });
 
-  // Setup: Custom Player Nickname (persisted in localStorage)
+  // Setup: Custom Player Nickname (persisted in localStorage & synced live to 1v1 peer)
   dom.nicknameInput.value = state.playerNickname;
   dom.nicknameInput.addEventListener('input', () => {
     state.playerNickname = dom.nicknameInput.value.slice(0, 18);
     localStorage.setItem(STORAGE_KEY_NICKNAME, getPlayerNickname());
+    if (state.p2pConnected) {
+      multiplayer.send({ type: 'HELLO', nickname: getPlayerNickname() });
+    }
     renderPlayerCards();
     if (state.activeTab === 'analysis') {
       renderAnalysisPanel();
@@ -3348,8 +4420,77 @@ function bindUiControls() {
     state.playerNickname = clean;
     dom.nicknameInput.value = clean;
     localStorage.setItem(STORAGE_KEY_NICKNAME, clean);
+    if (state.p2pConnected) {
+      multiplayer.send({ type: 'HELLO', nickname: clean });
+    }
     renderPlayerCards();
   });
+
+  // 1v1 Multiplayer Lobby Controls (Host & Join with 4-Character Room Codes)
+  dom.p2pSideSelector.addEventListener('click', (e) => {
+    const btn = e.target.closest('.side-option');
+    if (!btn) return;
+    state.p2pSetupSide = btn.dataset.side;
+    for (const el of dom.p2pSideSelector.querySelectorAll('.side-option')) {
+      el.classList.toggle('active', el === btn);
+    }
+    if (
+      !state.matchActive &&
+      state.moveRecords.length === 0 &&
+      !state.p2pConnected &&
+      state.p2pSetupSide !== 'random'
+    ) {
+      state.playerColor = state.p2pSetupSide;
+      state.orientation = state.p2pSetupSide;
+      renderAll();
+    }
+  });
+
+  dom.p2pTimeSelector.addEventListener('click', (e) => {
+    const btn = e.target.closest('.time-option');
+    if (!btn) return;
+    state.p2pSetupSeconds = Number(btn.dataset.seconds);
+    state.p2pSetupIncrement = Number(btn.dataset.increment || 0);
+    state.p2pSetupTimeLabel = btn.dataset.label;
+    for (const el of dom.p2pTimeSelector.querySelectorAll('.time-option')) {
+      el.classList.toggle('active', el === btn);
+    }
+    if (!state.matchActive && state.moveRecords.length === 0 && !state.p2pConnected) {
+      state.unlimitedTime = state.p2pSetupSeconds <= 0;
+      state.initialTimeMs = state.p2pSetupSeconds * 1000;
+      state.incrementMs = state.p2pSetupSeconds > 0 ? state.p2pSetupIncrement * 1000 : 0;
+      state.clocksMs = {
+        w: state.p2pSetupSeconds * 1000,
+        b: state.p2pSetupSeconds * 1000
+      };
+      renderClocks();
+    }
+  });
+
+  dom.btnCreateRoom.addEventListener('click', handleCreateRoom);
+  dom.btnCopyRoomCode.addEventListener('click', handleCopyRoomCode);
+  dom.btnLeaveRoom.addEventListener('click', handleLeaveP2PRoom);
+
+  dom.p2pJoinCodeInput.addEventListener('input', () => {
+    const norm = normalizeRoomCode(dom.p2pJoinCodeInput.value);
+    if (dom.p2pJoinCodeInput.value !== norm) {
+      dom.p2pJoinCodeInput.value = norm;
+    }
+    if (state.p2pLobbyErrorMsg) {
+      state.p2pLobbyErrorMsg = '';
+      renderP2PLobby();
+    }
+  });
+  dom.p2pJoinCodeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleJoinRoom();
+    }
+  });
+  dom.btnJoinRoom.addEventListener('click', handleJoinRoom);
+
+  dom.btnP2pAlertAccept.addEventListener('click', () => handleP2PAlertAction(true));
+  dom.btnP2pAlertDecline.addEventListener('click', () => handleP2PAlertAction(false));
 
   dom.btnCancelPremove.addEventListener('click', () =>
     clearPremoveQueue({ render: true, playSound: true })
@@ -3374,6 +4515,10 @@ function bindUiControls() {
   dom.tabBtnSetup.addEventListener('click', () => switchTab('setup'));
   dom.tabBtnPlay.addEventListener('click', () => switchTab('play'));
   dom.tabBtnAnalysis.addEventListener('click', () => {
+    if (state.isMultiplayer && state.matchActive && !state.gameOver) {
+      launchGameReview();
+      return;
+    }
     if (state.moveRecords.length > 0 && !state.analysisResult && !state.analysisRunning) {
       launchGameReview();
     } else {
@@ -3432,6 +4577,7 @@ function bindUiControls() {
     dom.gameoverOverlay.classList.add('hidden');
   });
   dom.btnGameoverAnalyze.addEventListener('click', launchGameReview);
+  dom.btnGameoverRematch.addEventListener('click', handleRematchClick);
   dom.btnGameoverNew.addEventListener('click', () => {
     dom.gameoverOverlay.classList.add('hidden');
     switchTab('setup');
@@ -3440,7 +4586,9 @@ function bindUiControls() {
   // Live Match actions
   dom.chkLiveEval.addEventListener('change', () => {
     state.showLiveEval = dom.chkLiveEval.checked;
-    if (state.showLiveEval) updateOptionalLiveEval();
+    if (state.showLiveEval && !(state.isMultiplayer && state.matchActive && !state.gameOver)) {
+      updateOptionalLiveEval();
+    }
     renderEvalBar();
   });
   dom.btnJumpLatest.addEventListener('click', () =>
@@ -3454,7 +4602,16 @@ function bindUiControls() {
   );
 
   dom.btnAnalyzeLive.addEventListener('click', launchGameReview);
-  dom.btnResign.addEventListener('click', handleResign);
+  dom.btnOfferDraw.addEventListener('click', handleOfferDrawClick);
+  dom.btnLiveRematch.addEventListener('click', handleRematchClick);
+  dom.btnResign.addEventListener('click', () => handleResign());
+
+  window.addEventListener('beforeunload', () => {
+    if (state.p2pConnected) {
+      multiplayer.send({ type: 'LEAVE' });
+    }
+    multiplayer.disconnect({ silent: true });
+  });
 
   // Game Review navigation & Advantage Graph scrubbing
   dom.btnRevFirst.addEventListener('click', () => setViewPly(0, true));
@@ -3533,6 +4690,9 @@ function bindUiControls() {
 }
 
 function renderAll() {
+  renderTopbarModeTabs();
+  renderP2PLobby();
+  renderP2PAlertBar();
   renderBoard();
   renderEvalBar();
   renderPlayerCards();

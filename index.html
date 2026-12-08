@@ -168,9 +168,41 @@
       </div>
       <div class="brand-copy">
         <h1>AMETHYST<span>CHESS</span></h1>
-        <p>Stockfish AI &amp; Post-Game Review</p>
+        <p>Stockfish AI, 1v1 Friend &amp; Review</p>
       </div>
     </div>
+
+    <!-- Segmented Mode Navigation Tabs -->
+    <nav class="topbar-mode-tabs" role="tablist" aria-label="Play Mode">
+      <button
+        id="mode-tab-ai"
+        class="topbar-mode-tab active"
+        type="button"
+        role="tab"
+        aria-selected="true"
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+          <rect x="4" y="8" width="16" height="12" rx="2.5"></rect>
+          <path d="M12 3v5M9 14h.01M15 14h.01M9 17.5h6"></path>
+        </svg>
+        <span>Play vs Stockfish</span>
+      </button>
+      <button
+        id="mode-tab-p2p"
+        class="topbar-mode-tab"
+        type="button"
+        role="tab"
+        aria-selected="false"
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+          <circle cx="9" cy="7" r="4"></circle>
+          <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"></path>
+        </svg>
+        <span>Play with Friend</span>
+        <span id="p2p-live-dot" class="p2p-live-dot hidden" aria-hidden="true"></span>
+      </button>
+    </nav>
 
     <div class="topbar-actions">
       <div id="engine-status-pill" class="status-pill status-loading" title="Stockfish Web Worker Status">
@@ -221,6 +253,15 @@
     <!-- Left / Center Board Area -->
     <section class="board-stage" aria-label="Chessboard Stage">
       <div class="board-column">
+        <!-- Multiplayer Live Notification Strip (Draw Offers, Rematch Requests & Disconnect Alerts) -->
+        <div id="p2p-alert-bar" class="p2p-alert-bar hidden" role="status" aria-live="polite">
+          <span id="p2p-alert-text" class="p2p-alert-text"></span>
+          <div id="p2p-alert-actions" class="p2p-alert-actions hidden">
+            <button id="btn-p2p-alert-accept" class="p2p-alert-btn p2p-btn-accept" type="button">Accept</button>
+            <button id="btn-p2p-alert-decline" class="p2p-alert-btn p2p-btn-decline" type="button">Decline</button>
+          </div>
+        </div>
+
         <!-- Top Player Bar -->
         <div id="player-card-top" class="player-card">
           <div class="player-info">
@@ -293,6 +334,9 @@
                     </svg>
                     Analyze Game (Review)
                   </button>
+                  <button id="btn-gameover-rematch" class="btn-secondary btn-rematch hidden" type="button">
+                    &#8635; Rematch (Swap Colors)
+                  </button>
                   <button id="btn-gameover-new" class="btn-secondary" type="button">New Match</button>
                 </div>
               </div>
@@ -358,88 +402,227 @@
             </div>
           </div>
 
-          <!-- Side Selection -->
-          <div class="setup-group">
-            <label class="setup-label">Play As</label>
-            <div class="side-selector" id="side-selector">
-              <button type="button" class="side-option active" data-side="w">
-                <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon">
-                  <use href="#piece-wK" x="0" y="0" width="45" height="45"></use>
-                </svg>
-                <span>White</span>
-              </button>
-              <button type="button" class="side-option" data-side="random">
-                <div class="random-king-split">
+          <!-- MODE A: PLAY VS STOCKFISH SETUP -->
+          <div id="setup-ai-controls" class="setup-mode-section">
+            <!-- Side Selection -->
+            <div class="setup-group">
+              <label class="setup-label">Play As</label>
+              <div class="side-selector" id="side-selector">
+                <button type="button" class="side-option active" data-side="w">
                   <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon">
                     <use href="#piece-wK" x="0" y="0" width="45" height="45"></use>
                   </svg>
+                  <span>White</span>
+                </button>
+                <button type="button" class="side-option" data-side="random">
+                  <div class="random-king-split">
+                    <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon">
+                      <use href="#piece-wK" x="0" y="0" width="45" height="45"></use>
+                    </svg>
+                    <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon side-king-dark">
+                      <use href="#piece-bK" x="0" y="0" width="45" height="45"></use>
+                    </svg>
+                  </div>
+                  <span>Random</span>
+                </button>
+                <button type="button" class="side-option" data-side="b">
                   <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon side-king-dark">
                     <use href="#piece-bK" x="0" y="0" width="45" height="45"></use>
                   </svg>
-                </div>
-                <span>Random</span>
-              </button>
-              <button type="button" class="side-option" data-side="b">
-                <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon side-king-dark">
-                  <use href="#piece-bK" x="0" y="0" width="45" height="45"></use>
-                </svg>
-                <span>Black</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Time Controls -->
-          <div class="setup-group">
-            <label class="setup-label">Time Control</label>
-            <div class="time-grid" id="time-selector">
-              <button type="button" class="time-option" data-seconds="60" data-increment="0" data-label="Bullet 1+0">
-                <span class="time-cat">Bullet</span>
-                <strong>1+0</strong>
-              </button>
-              <button type="button" class="time-option" data-seconds="180" data-increment="0" data-label="Blitz 3+0">
-                <span class="time-cat">Blitz</span>
-                <strong>3+0</strong>
-              </button>
-              <button type="button" class="time-option" data-seconds="300" data-increment="0" data-label="Blitz 5+0">
-                <span class="time-cat">Blitz</span>
-                <strong>5+0</strong>
-              </button>
-              <button type="button" class="time-option active" data-seconds="600" data-increment="0" data-label="Rapid 10+0">
-                <span class="time-cat">Rapid</span>
-                <strong>10+0</strong>
-              </button>
-              <button type="button" class="time-option" data-seconds="900" data-increment="10" data-label="Rapid 15+10">
-                <span class="time-cat">Rapid</span>
-                <strong>15+10</strong>
-              </button>
-              <button type="button" class="time-option" data-seconds="1800" data-increment="0" data-label="Classical 30+0">
-                <span class="time-cat">Classical</span>
-                <strong>30+0</strong>
-              </button>
-              <button type="button" class="time-option time-unlimited" data-seconds="0" data-increment="0" data-label="Unlimited">
-                <span class="time-cat">Casual</span>
-                <strong>&infin; Unlimited</strong>
-              </button>
-            </div>
-          </div>
-
-          <!-- 10 Difficulty Levels -->
-          <div class="setup-group">
-            <div class="setup-label-row">
-              <label class="setup-label">Engine Strength (10 Levels)</label>
-              <span id="selected-elo-pill" class="elo-pill-highlight">~1200 ELO</span>
-            </div>
-
-            <div id="level-grid" class="level-grid" role="radiogroup" aria-label="Difficulty Level">
-              <!-- Populated dynamically from DIFFICULTY_LEVELS -->
-            </div>
-
-            <div id="level-detail-card" class="level-detail-card">
-              <div class="level-detail-top">
-                <strong id="level-detail-title">Level 4 &bull; Club Hobbyist</strong>
-                <span id="level-detail-elo" class="level-detail-elo">~1200 ELO</span>
+                  <span>Black</span>
+                </button>
               </div>
-              <p id="level-detail-desc">Solid fundamentals &amp; 2-move tactics</p>
+            </div>
+
+            <!-- Time Controls -->
+            <div class="setup-group">
+              <label class="setup-label">Time Control</label>
+              <div class="time-grid" id="time-selector">
+                <button type="button" class="time-option" data-seconds="60" data-increment="0" data-label="Bullet 1+0">
+                  <span class="time-cat">Bullet</span>
+                  <strong>1+0</strong>
+                </button>
+                <button type="button" class="time-option" data-seconds="180" data-increment="0" data-label="Blitz 3+0">
+                  <span class="time-cat">Blitz</span>
+                  <strong>3+0</strong>
+                </button>
+                <button type="button" class="time-option" data-seconds="300" data-increment="0" data-label="Blitz 5+0">
+                  <span class="time-cat">Blitz</span>
+                  <strong>5+0</strong>
+                </button>
+                <button type="button" class="time-option active" data-seconds="600" data-increment="0" data-label="Rapid 10+0">
+                  <span class="time-cat">Rapid</span>
+                  <strong>10+0</strong>
+                </button>
+                <button type="button" class="time-option" data-seconds="900" data-increment="10" data-label="Rapid 15+10">
+                  <span class="time-cat">Rapid</span>
+                  <strong>15+10</strong>
+                </button>
+                <button type="button" class="time-option" data-seconds="1800" data-increment="0" data-label="Classical 30+0">
+                  <span class="time-cat">Classical</span>
+                  <strong>30+0</strong>
+                </button>
+                <button type="button" class="time-option time-unlimited" data-seconds="0" data-increment="0" data-label="Unlimited">
+                  <span class="time-cat">Casual</span>
+                  <strong>&infin; Unlimited</strong>
+                </button>
+              </div>
+            </div>
+
+            <!-- 10 Difficulty Levels -->
+            <div class="setup-group">
+              <div class="setup-label-row">
+                <label class="setup-label">Engine Strength (10 Levels)</label>
+                <span id="selected-elo-pill" class="elo-pill-highlight">~1200 ELO</span>
+              </div>
+
+              <div id="level-grid" class="level-grid" role="radiogroup" aria-label="Difficulty Level">
+                <!-- Populated dynamically from DIFFICULTY_LEVELS -->
+              </div>
+
+              <div id="level-detail-card" class="level-detail-card">
+                <div class="level-detail-top">
+                  <strong id="level-detail-title">Level 4 &bull; Club Hobbyist</strong>
+                  <span id="level-detail-elo" class="level-detail-elo">~1200 ELO</span>
+                </div>
+                <p id="level-detail-desc">Solid fundamentals &amp; 2-move tactics</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- MODE B: PLAY WITH FRIEND (1v1 WEBRTC P2P ONLINE LOBBY) -->
+          <div id="setup-p2p-controls" class="setup-mode-section hidden">
+            <!-- Status / Error Feedback Pill -->
+            <div id="p2p-lobby-error" class="p2p-lobby-error hidden" role="alert"></div>
+
+            <!-- Active Room Code Card (Shown once Host creates room or Peer connects) -->
+            <div id="p2p-active-room-card" class="p2p-lobby-card p2p-active-room-card hidden">
+              <div class="p2p-card-head">
+                <span class="p2p-card-title">Active 1v1 Room</span>
+                <span id="p2p-room-status-pill" class="p2p-waiting-pill">
+                  <span class="spinner-dot"></span>
+                  <span id="p2p-room-status-text">Waiting for friend to enter code...</span>
+                </span>
+              </div>
+
+              <div class="p2p-code-showcase">
+                <div id="p2p-room-code-display" class="p2p-room-code-badge" aria-label="4-Character Room Code">----</div>
+                <button id="btn-copy-room-code" class="btn-secondary p2p-copy-btn" type="button" title="Copy 4-Character Code">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span id="copy-code-btn-text">Copy Code</span>
+                </button>
+              </div>
+
+              <p id="p2p-room-meta" class="p2p-room-meta">Share this 4-character code with your friend to start immediately.</p>
+
+              <button id="btn-leave-room" class="btn-danger-outline btn-block p2p-leave-btn" type="button">
+                Cancel / Leave Room
+              </button>
+            </div>
+
+            <!-- 1. Create Room (Host) Card -->
+            <div id="p2p-create-card" class="p2p-lobby-card">
+              <div class="p2p-card-head">
+                <span class="p2p-card-title">Create Room (Host)</span>
+                <span class="elo-pill-highlight">4-Char Code</span>
+              </div>
+
+              <div class="setup-group">
+                <label class="setup-label">Your Side</label>
+                <div class="side-selector p2p-side-selector" id="p2p-side-selector">
+                  <button type="button" class="side-option" data-side="w">
+                    <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon">
+                      <use href="#piece-wK" x="0" y="0" width="45" height="45"></use>
+                    </svg>
+                    <span>White</span>
+                  </button>
+                  <button type="button" class="side-option active" data-side="random">
+                    <div class="random-king-split">
+                      <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon">
+                        <use href="#piece-wK" x="0" y="0" width="45" height="45"></use>
+                      </svg>
+                      <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon side-king-dark">
+                        <use href="#piece-bK" x="0" y="0" width="45" height="45"></use>
+                      </svg>
+                    </div>
+                    <span>Random</span>
+                  </button>
+                  <button type="button" class="side-option" data-side="b">
+                    <svg viewBox="0 0 45 45" preserveAspectRatio="xMidYMid meet" class="side-king-icon side-king-dark">
+                      <use href="#piece-bK" x="0" y="0" width="45" height="45"></use>
+                    </svg>
+                    <span>Black</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setup-group">
+                <label class="setup-label">Time Control</label>
+                <div class="time-grid p2p-time-grid" id="p2p-time-selector">
+                  <button type="button" class="time-option" data-seconds="60" data-increment="0" data-label="Bullet 1+0">
+                    <span class="time-cat">Bullet</span>
+                    <strong>1+0</strong>
+                  </button>
+                  <button type="button" class="time-option" data-seconds="180" data-increment="0" data-label="Blitz 3+0">
+                    <span class="time-cat">Blitz</span>
+                    <strong>3+0</strong>
+                  </button>
+                  <button type="button" class="time-option" data-seconds="300" data-increment="0" data-label="Blitz 5+0">
+                    <span class="time-cat">Blitz</span>
+                    <strong>5+0</strong>
+                  </button>
+                  <button type="button" class="time-option active" data-seconds="600" data-increment="0" data-label="Rapid 10+0">
+                    <span class="time-cat">Rapid</span>
+                    <strong>10+0</strong>
+                  </button>
+                  <button type="button" class="time-option" data-seconds="900" data-increment="10" data-label="Rapid 15+10">
+                    <span class="time-cat">Rapid</span>
+                    <strong>15+10</strong>
+                  </button>
+                  <button type="button" class="time-option" data-seconds="1800" data-increment="0" data-label="Classical 30+0">
+                    <span class="time-cat">Classical</span>
+                    <strong>30+0</strong>
+                  </button>
+                  <button type="button" class="time-option time-unlimited" data-seconds="0" data-increment="0" data-label="Unlimited">
+                    <span class="time-cat">Casual</span>
+                    <strong>&infin; Unlimited</strong>
+                  </button>
+                </div>
+              </div>
+
+              <button id="btn-create-room" class="btn-primary-glow btn-block" type="button">
+                Create Room
+              </button>
+            </div>
+
+            <div id="p2p-or-divider" class="p2p-or-divider"><span>OR JOIN ROOM</span></div>
+
+            <!-- 2. Join Room (Guest) Card -->
+            <div id="p2p-join-card" class="p2p-lobby-card">
+              <div class="p2p-card-head">
+                <span class="p2p-card-title">Join Room (Guest)</span>
+                <span class="p2p-card-hint">Enter friend's 4-char code</span>
+              </div>
+
+              <div class="p2p-join-row">
+                <input
+                  id="p2p-join-code-input"
+                  class="p2p-join-code-input"
+                  type="text"
+                  maxlength="4"
+                  placeholder="K7M2"
+                  autocapitalize="characters"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="4-Character Room Code"
+                />
+                <button id="btn-join-room" class="btn-primary-glow p2p-join-btn" type="button">
+                  Join
+                </button>
+              </div>
             </div>
           </div>
 
@@ -455,7 +638,7 @@
           </div>
         </div>
 
-        <div class="panel-footer">
+        <div id="setup-ai-footer" class="panel-footer">
           <button id="btn-start-game" class="btn-primary-glow btn-block" type="button">
             Start Match
           </button>
@@ -508,9 +691,15 @@
           <button id="btn-live-last" class="nav-btn" type="button" title="Latest Position (End / Down)">&#9654;|</button>
         </div>
 
-        <div class="panel-footer live-actions-grid">
+        <div id="live-actions-footer" class="panel-footer live-actions-grid">
           <button id="btn-analyze-live" class="btn-primary-glow" type="button" disabled>
             Analyze Game
+          </button>
+          <button id="btn-offer-draw" class="btn-secondary hidden" type="button">
+            Offer Draw
+          </button>
+          <button id="btn-live-rematch" class="btn-secondary hidden" type="button">
+            &#8635; Rematch
           </button>
           <button id="btn-resign" class="btn-danger-outline" type="button">
             Resign
@@ -591,8 +780,8 @@
                 >
                   <defs>
                     <linearGradient id="levy-bg" x1="0" y1="0" x2="1" y2="1">
-                      <stop offset="0%" stop-color="#4c1d95" />
-                      <stop offset="100%" stop-color="#1e1b4b" />
+                      <stop offset="0%" style="stop-color: var(--purple-700)" />
+                      <stop offset="100%" style="stop-color: var(--bg-elevated)" />
                     </linearGradient>
                   </defs>
                   <rect width="44" height="44" fill="url(#levy-bg)" />
@@ -601,7 +790,7 @@
                   <rect x="14.5" y="16" width="6" height="4.2" rx="1.2" fill="none" stroke="#111827" stroke-width="1.4" />
                   <rect x="23.5" y="16" width="6" height="4.2" rx="1.2" fill="none" stroke="#111827" stroke-width="1.4" />
                   <line x1="20.5" y1="18" x2="23.5" y2="18" stroke="#111827" stroke-width="1.3" />
-                  <path d="M10 42c1.5-8 6.5-12 12-12s10.5 4 12 12" fill="#7c3aed" />
+                  <path d="M10 42c1.5-8 6.5-12 12-12s10.5 4 12 12" style="fill: var(--purple-600)" />
                 </svg>
               </div>
               <div id="coach-badge" class="cls-badge coach-corner-badge cls-best">&starf;</div>
@@ -676,6 +865,7 @@
   <!-- Floating Drag Piece Layer -->
   <div id="drag-ghost" class="drag-ghost hidden" aria-hidden="true"></div>
 
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
