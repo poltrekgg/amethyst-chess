@@ -244,12 +244,16 @@ body[data-theme='carbon'] {
 }
 
 html {
+  width: 100%;
+  max-width: 100vw;
   min-height: 100vh;
   min-height: 100dvh;
   overflow-x: hidden;
 }
 
 body {
+  width: 100%;
+  max-width: 100vw;
   min-height: 100vh;
   min-height: 100dvh;
   display: flex;
@@ -2807,6 +2811,8 @@ body[data-theme='crimson'] .premove-banner button:hover {
    ========================================================================== */
 
 .app-footer {
+  position: static;
+  margin-top: auto;
   flex-shrink: 0;
   width: 100%;
   padding: 6px 16px calc(6px + env(safe-area-inset-bottom, 0px));
@@ -2920,7 +2926,8 @@ body[data-theme='crimson'] .premove-banner button:hover {
   .side-panel {
     width: 100%;
     max-width: 560px;
-    height: 600px;
+    height: auto;
+    max-height: none;
   }
 
   .btn-label-desktop {
@@ -2931,15 +2938,19 @@ body[data-theme='crimson'] .premove-banner button:hover {
 @media (max-width: 768px) {
   html,
   body {
+    width: 100%;
+    max-width: 100vw;
     min-height: 100dvh;
+    overflow-x: hidden;
     overflow-y: auto;
   }
 
   .topbar {
     height: auto;
     min-height: 54px;
-    padding: 6px 10px;
+    padding: 7px 10px;
     gap: 6px;
+    row-gap: 7px;
   }
 
   .brand {
@@ -2975,11 +2986,14 @@ body[data-theme='crimson'] .premove-banner button:hover {
     flex-shrink: 0;
   }
 
-  /* Keep theme dropdown cleanly inside 375px mobile viewport without left/right clipping */
+  /* Pin theme dropdown cleanly inside 375px+ mobile viewport without left/right clipping */
   .theme-popover {
-    left: -40px;
-    right: auto;
-    width: min(218px, calc(100vw - 20px));
+    position: fixed;
+    top: 52px;
+    right: 10px;
+    left: auto;
+    width: min(230px, calc(100vw - 20px));
+    z-index: 200;
   }
 
   /* Ergonomic touch targets without causing 375px topbar or board-modal overflow */
@@ -2999,6 +3013,16 @@ body[data-theme='crimson'] .premove-banner button:hover {
     white-space: nowrap;
   }
 
+  .topbar-mode-tab {
+    min-height: 40px;
+    min-width: 0;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 0.74rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .panel-tab,
   .nav-btn,
   .side-option,
@@ -3013,6 +3037,15 @@ body[data-theme='crimson'] .premove-banner button:hover {
     min-width: 44px;
   }
 
+  .nav-transport {
+    padding: 8px 10px;
+  }
+
+  .nav-transport .nav-btn {
+    min-width: 0;
+    min-height: 44px;
+  }
+
   .modal-close-btn {
     width: 32px;
     height: 32px;
@@ -3020,8 +3053,15 @@ body[data-theme='crimson'] .premove-banner button:hover {
     min-height: 32px;
   }
 
+  .board-modal-backdrop {
+    padding: 10px;
+    overflow-y: auto;
+  }
+
   .gameover-card {
-    padding: 16px 15px 14px;
+    padding: 13px 13px 12px;
+    max-height: 100%;
+    overflow-y: auto;
   }
 
   .gameover-close {
@@ -3030,27 +3070,28 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .gameover-badge {
-    margin-bottom: 6px;
+    margin-bottom: 5px;
   }
 
   .gameover-title {
-    font-size: 1.18rem;
+    font-size: 1.12rem;
     padding-inline: 26px;
   }
 
   .gameover-subtitle {
-    font-size: 0.78rem;
-    margin-bottom: 12px;
+    font-size: 0.76rem;
+    margin-bottom: 10px;
   }
 
   .gameover-actions {
-    gap: 7px;
+    gap: 6px;
   }
 
   .gameover-actions .btn-primary-glow,
   .gameover-actions .btn-secondary {
-    min-height: 40px;
-    height: 40px;
+    min-height: 38px;
+    height: 38px;
+    font-size: 0.8rem;
   }
 
   .nickname-input {
@@ -3065,11 +3106,13 @@ body[data-theme='crimson'] .premove-banner button:hover {
     gap: 12px;
     padding: 10px 3vw 20px;
     min-height: 0;
+    width: 100%;
   }
 
   .board-stage,
   .board-column {
-    width: min(94vw, 440px);
+    width: min(94vw, 56dvh, 440px);
+    max-width: 100%;
   }
 
   .player-card,
@@ -3090,14 +3133,8 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .p2p-alert-btn {
-    min-height: 34px;
-    height: 34px;
-  }
-
-  .topbar-mode-tab {
-    min-height: 38px;
-    padding: 0 8px;
-    font-size: 0.75rem;
+    min-height: 36px;
+    height: 36px;
   }
 
   .player-info {
@@ -3142,7 +3179,8 @@ body[data-theme='crimson'] .premove-banner button:hover {
 
   /* Integrated Evaluation Bar + Full-Width 1:1 Square Chessboard */
   .board-play-area {
-    width: min(94vw, 440px);
+    width: min(94vw, 56dvh, 440px);
+    max-width: 100%;
     gap: 0;
     border-radius: 10px;
     overflow: hidden;
@@ -3212,10 +3250,12 @@ body[data-theme='crimson'] .premove-banner button:hover {
     font-size: 0.58rem;
   }
 
+  /* Full-height vertical flow on mobile: never clip Setup, Play with Friend, or Review */
   .side-panel {
     width: min(94vw, 440px);
-    max-width: 440px;
+    max-width: 100%;
     height: auto;
+    max-height: none;
     min-height: 0;
     overflow: hidden;
   }
@@ -3225,8 +3265,93 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .setup-scroll {
+    padding: 12px;
+    gap: 12px;
     max-height: none;
     overflow: visible;
+  }
+
+  /* Play with Friend Mobile Lobby: vertical stack, iOS-safe 18px code input, 44px touch controls */
+  .setup-mode-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .p2p-lobby-card {
+    padding: 12px;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .p2p-waiting-pill {
+    max-width: 100%;
+    white-space: normal;
+    line-height: 1.25;
+  }
+
+  .p2p-code-showcase {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .p2p-room-code-badge {
+    font-size: 1.55rem;
+    letter-spacing: 0.22em;
+    text-align: center;
+  }
+
+  .p2p-copy-btn {
+    min-height: 44px;
+    height: 44px;
+    flex: 1 1 130px;
+    justify-content: center;
+  }
+
+  .p2p-leave-btn {
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .p2p-join-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .p2p-join-code-input {
+    width: 100%;
+    min-height: 48px;
+    height: 48px;
+    padding: 0 14px;
+    font-size: 18px; /* >= 16px prevents iOS Safari auto-zoom on focus */
+    letter-spacing: 0.28em;
+  }
+
+  .p2p-join-btn {
+    width: 100%;
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .live-actions-grid {
+    padding: 10px 12px;
+  }
+
+  .live-actions-grid > button {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+    min-height: 44px;
+    height: 44px;
+  }
+
+  .coach-title-row {
+    flex-wrap: wrap;
+    gap: 5px;
   }
 
   .moves-scroll-area {
