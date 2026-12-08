@@ -296,6 +296,25 @@ class SoundManager {
   }
 
   /**
+   * Subtle soft cancel tick when clearing queued pre-moves.
+   */
+  playPremoveCancel() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    this._playNoiseBurst(ctx, t, 0.018, 1100, 0.06);
+    this._playTone(ctx, {
+      type: 'sine',
+      freqStart: 350,
+      freqEnd: 210,
+      startTime: t,
+      duration: 0.042,
+      gainPeak: 0.075,
+      attack: 0.002
+    });
+  }
+
+  /**
    * Crisp snappy pre-move execution sound (instantaneous Chess.com / Lichess style snap).
    */
   playPremoveExecute(isCapture = false) {

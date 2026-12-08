@@ -74,13 +74,19 @@ const OPERA_GAME_MOVES = [
    Chess.js Compatibility & Position Helpers
    ========================================================================== */
 
+const MAX_PREMOVE_QUEUE = 16;
+
 /**
- * Computes Chess.com / Lichess style geometrically reachable pre-move destination squares
- * for a friendly piece while waiting on the bot's turn (allows recaptures on friendly squares
- * and lines through current blockers that may open after the bot moves).
+ * Computes Chess.com / Lichess style pseudo-legal pre-move destination squares
+ * on a virtual board state (`piece` at `originSq`), allowing speculative captures/recaptures
+ * and lines through current blockers that may vacate or open after opponent replies.
  */
-function computePremoveTargets(chess, originSq, playerColor) {
-  const piece = chess.get(originSq);
+function computePseudoLegalPremoveTargetsForPiece(
+  piece,
+  originSq,
+  playerColor,
+  { canCastleKingside = false, canCastleQueenside = false } = {}
+) {
   if (!piece || piece.color !== playerColor) return [];
 
   const f0 = originSq.charCodeAt(0) - 97;
@@ -111,9 +117,11 @@ function computePremoveTargets(chess, originSq, playerColor) {
           break;
         case 'k': {
           const homeRank = playerColor === 'w' ? 1 : 8;
-          const isCastleGesture =
-            f0 === 4 && r0 === homeRank && r === homeRank && (f === 6 || f === 2 || f === 7 || f === 0);
-          ok = (adf <= 1 && adr <= 1) || isCastleGesture;
+          const isKingsideCastle =
+            canCastleKingside && f0 === 4 && r0 === homeRank && r === homeRank && (f === 6 || f === 7);
+          const isQueensideCastle =
+            canCastleQueenside && f0 === 4 && r0 === homeRank && r === homeRank && (f === 2 || f === 0);
+          ok = (adf <= 1 && adr <= 1) || isKingsideCastle || isQueensideCastle;
           break;
         }
         case 'p': {
@@ -502,12 +510,14 @@ const state = {
   moveRecords: [], // Move metadata for ply 1..N
   viewPly: 0,
 
-  // Board interaction & Pre-move state
+  // Board interaction & Multi-Premove Queue state
   selectedSquare: null,
   legalTargetsFromSelected: [], // verbose chess.js moves from selectedSquare
-  premove: null, // { from, to, promotion: 'q' }
+  premoveQueue: [], // Ordered array of { from, to, promotion, pieceType, pieceCode }
+  virtualFen: '', // Simulated virtual FEN applying all queued premoves sequentially
+  virtualPremoveState: null, // Cached virtual board map, FEN, highlighted squares & queue badges
   premoveSelectedSq: null,
-  premoveTargets: [], // string[] of reachable pre-move target squares
+  premoveTargets: [], // string[] of reachable pre-move target squares on the virtual board
   promotionPending: null, // { from, to }
   aiThinking: false,
   showLiveEval: false,
@@ -795,9 +805,11 @@ function resetBoardState({
 
   state.selectedSquare = null;
   state.legalTargetsFromSelected = [];
-  state.premove = null;
+  state.premoveQueue = [];
   state.premoveSelectedSq = null;
   state.premoveTargets = [];
+  state.virtualPremoveState = null;
+  state.virtualFen = state.chess.fen();
   state.promotionPending = null;
   state.aiThinking = false;
   state.liveEvalCache = { whiteCp: 20, whiteMate: null };
@@ -937,43 +949,276 @@ function canUserQueuePremoveNow() {
   return state.chess.turn() !== state.playerColor;
 }
 
-function clearPremove(shouldRender = true) {
-  const hadAny = Boolean(state.premove || state.premoveSelectedSq);
-  state.premove = null;
+function boardMatrixToSquareMap(chessInstance) {
+  const map = new Map();
+  const board = chessInstance.board();
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = board[r][c];
+      if (p) {
+        map.set(`${FILES[c]}${8 - r}`, {
+          color: p.color,
+          type: p.type,
+          movedByPremove: false
+        });
+      }
+    }
+  }
+  return map;
+}
+
+function squareMapToVirtualFen(squareMap, activeColor, baseFen) {
+  const parts = (baseFen || '').split(' ');
+  const castling = parts[2] || '-';
+  const rows = [];
+
+  for (let rank = 8; rank >= 1; rank--) {
+    let rowStr = '';
+    let empty = 0;
+    for (let f = 0; f < 8; f++) {
+      const p = squareMap.get(`${FILES[f]}${rank}`);
+      if (!p) {
+        empty++;
+      } else {
+        if (empty > 0) {
+          rowStr += String(empty);
+          empty = 0;
+        }
+        rowStr += p.color === 'w' ? p.type.toUpperCase() : p.type;
+      }
+    }
+    if (empty > 0) rowStr += String(empty);
+    rows.push(rowStr);
+  }
+
+  return `${rows.join('/')} ${activeColor} ${castling} - 0 1`;
+}
+
+/**
+ * Rebuilds the simulated virtual board state (`state.virtualFen` and `state.virtualPremoveState`)
+ * by sequentially applying all currently queued pre-moves in `state.premoveQueue` on top of
+ * the live `state.chess` board (skipping opponent turns, Lichess / Chess.com style).
+ */
+function rebuildVirtualPremoveState() {
+  const baseFen = state.chess.fen();
+  const fenCastling = baseFen.split(' ')[2] || '-';
+  const realMap = boardMatrixToSquareMap(state.chess);
+  const virtualMap = new Map();
+
+  for (const [sq, p] of realMap.entries()) {
+    virtualMap.set(sq, { color: p.color, type: p.type, movedByPremove: false });
+  }
+
+  const highlightedSquares = new Set();
+  const stepBadgesBySquare = new Map();
+  let kingMovedInQueue = false;
+  let rookHMoved = false;
+  let rookAMoved = false;
+
+  const homeRank = state.playerColor === 'w' ? 1 : 8;
+  const kingHomeSq = `e${homeRank}`;
+  const rookHSq = `h${homeRank}`;
+  const rookASq = `a${homeRank}`;
+  const promoRank = state.playerColor === 'w' ? 8 : 1;
+
+  for (let idx = 0; idx < state.premoveQueue.length; idx++) {
+    const pm = state.premoveQueue[idx];
+    const stepNum = idx + 1;
+
+    highlightedSquares.add(pm.from);
+    highlightedSquares.add(pm.to);
+    if (!stepBadgesBySquare.has(pm.to)) {
+      stepBadgesBySquare.set(pm.to, []);
+    }
+    stepBadgesBySquare.get(pm.to).push(stepNum);
+
+    const movingPiece = virtualMap.get(pm.from);
+    if (!movingPiece || movingPiece.color !== state.playerColor) {
+      continue;
+    }
+
+    virtualMap.delete(pm.from);
+
+    // Apply virtual Rook hop if this pre-move is a castling gesture
+    if (movingPiece.type === 'k' && pm.from === kingHomeSq) {
+      if (pm.to === `g${homeRank}`) {
+        const hRook = virtualMap.get(rookHSq);
+        if (hRook && hRook.color === state.playerColor && hRook.type === 'r') {
+          virtualMap.delete(rookHSq);
+          virtualMap.set(`f${homeRank}`, {
+            color: state.playerColor,
+            type: 'r',
+            movedByPremove: true
+          });
+        }
+      } else if (pm.to === `c${homeRank}`) {
+        const aRook = virtualMap.get(rookASq);
+        if (aRook && aRook.color === state.playerColor && aRook.type === 'r') {
+          virtualMap.delete(rookASq);
+          virtualMap.set(`d${homeRank}`, {
+            color: state.playerColor,
+            type: 'r',
+            movedByPremove: true
+          });
+        }
+      }
+      kingMovedInQueue = true;
+    }
+
+    if (pm.from === rookHSq) rookHMoved = true;
+    if (pm.from === rookASq) rookAMoved = true;
+
+    const destRank = parseInt(pm.to[1], 10);
+    const finalType =
+      movingPiece.type === 'p' && destRank === promoRank
+        ? pm.promotion || 'q'
+        : movingPiece.type;
+
+    virtualMap.set(pm.to, {
+      color: state.playerColor,
+      type: finalType,
+      movedByPremove: true
+    });
+  }
+
+  const kFlag = state.playerColor === 'w' ? 'K' : 'k';
+  const qFlag = state.playerColor === 'w' ? 'Q' : 'q';
+  const hPiece = virtualMap.get(rookHSq);
+  const aPiece = virtualMap.get(rookASq);
+  const kPiece = virtualMap.get(kingHomeSq);
+  const kingStillHome =
+    !kingMovedInQueue && kPiece && kPiece.color === state.playerColor && kPiece.type === 'k';
+
+  const canCastleKingside = Boolean(
+    kingStillHome &&
+      !rookHMoved &&
+      fenCastling.includes(kFlag) &&
+      hPiece &&
+      hPiece.color === state.playerColor &&
+      hPiece.type === 'r'
+  );
+  const canCastleQueenside = Boolean(
+    kingStillHome &&
+      !rookAMoved &&
+      fenCastling.includes(qFlag) &&
+      aPiece &&
+      aPiece.color === state.playerColor &&
+      aPiece.type === 'r'
+  );
+
+  const virtualFen = squareMapToVirtualFen(virtualMap, state.playerColor, baseFen);
+  let virtualChess = null;
+  try {
+    virtualChess = new Chess(virtualFen);
+  } catch {
+    // Speculative capture onto enemy King's current square leaves one King off virtualFen;
+    // virtualMap continues tracking all pieces cleanly.
+    virtualChess = null;
+  }
+
+  state.virtualFen = virtualFen;
+  state.virtualPremoveState = {
+    baseFen,
+    realMap,
+    virtualMap,
+    virtualFen,
+    virtualChess,
+    highlightedSquares,
+    stepBadgesBySquare,
+    canCastleKingside,
+    canCastleQueenside
+  };
+  return state.virtualPremoveState;
+}
+
+function ensureVirtualPremoveState() {
+  const currentFen = state.chess.fen();
+  if (!state.virtualPremoveState || state.virtualPremoveState.baseFen !== currentFen) {
+    return rebuildVirtualPremoveState();
+  }
+  return state.virtualPremoveState;
+}
+
+function getVirtualPieceAt(sq) {
+  const vState = ensureVirtualPremoveState();
+  return vState.virtualMap.get(sq) || null;
+}
+
+function computeVirtualPremoveTargets(originSq) {
+  const vState = ensureVirtualPremoveState();
+  const piece = vState.virtualMap.get(originSq);
+  if (!piece || piece.color !== state.playerColor) return [];
+  return computePseudoLegalPremoveTargetsForPiece(piece, originSq, state.playerColor, {
+    canCastleKingside: vState.canCastleKingside,
+    canCastleQueenside: vState.canCastleQueenside
+  });
+}
+
+function clearPremoveQueue({ render = true, playSound = false } = {}) {
+  const hadQueuedMoves = state.premoveQueue.length > 0;
+  const hadSelection = Boolean(state.premoveSelectedSq);
+  if (!hadQueuedMoves && !hadSelection) return;
+
+  state.premoveQueue = [];
   state.premoveSelectedSq = null;
   state.premoveTargets = [];
-  if (shouldRender && hadAny) {
-    syncBoardInteractiveHighlights();
+  rebuildVirtualPremoveState();
+
+  if (playSound && hadQueuedMoves) {
+    audio.playPremoveCancel();
+  }
+  if (render) {
+    if (hadQueuedMoves) {
+      renderBoard();
+    } else {
+      syncBoardInteractiveHighlights();
+    }
     renderLiveHeader();
   }
 }
 
+function clearPremove(shouldRender = true, playSound = false) {
+  clearPremoveQueue({ render: shouldRender, playSound });
+}
+
 function queuePremove(fromSq, toSq) {
   if (!canUserQueuePremoveNow()) return false;
-  const piece = state.chess.get(fromSq);
+  if (state.premoveQueue.length >= MAX_PREMOVE_QUEUE) return false;
+
+  const vState = ensureVirtualPremoveState();
+  const piece = vState.virtualMap.get(fromSq);
   if (!piece || piece.color !== state.playerColor) return false;
 
-  const reachable = computePremoveTargets(state.chess, fromSq, state.playerColor);
+  const reachable = computeVirtualPremoveTargets(fromSq);
   if (!reachable.includes(toSq)) return false;
 
   // Normalize King-onto-Rook castling pre-moves (e.g. e1->h1 => e1->g1)
   let normalizedTo = toSq;
   if (piece.type === 'k') {
-    if (fromSq === 'e1' && toSq === 'h1') normalizedTo = 'g1';
-    else if (fromSq === 'e1' && toSq === 'a1') normalizedTo = 'c1';
-    else if (fromSq === 'e8' && toSq === 'h8') normalizedTo = 'g8';
-    else if (fromSq === 'e8' && toSq === 'a8') normalizedTo = 'c8';
+    if (fromSq === 'e1' && toSq === 'h1' && vState.canCastleKingside) normalizedTo = 'g1';
+    else if (fromSq === 'e1' && toSq === 'a1' && vState.canCastleQueenside) normalizedTo = 'c1';
+    else if (fromSq === 'e8' && toSq === 'h8' && vState.canCastleKingside) normalizedTo = 'g8';
+    else if (fromSq === 'e8' && toSq === 'a8' && vState.canCastleQueenside) normalizedTo = 'c8';
   }
+  if (normalizedTo === fromSq) return false;
 
-  state.premove = {
+  const promoRank = state.playerColor === 'w' ? 8 : 1;
+  const destRank = parseInt(normalizedTo[1], 10);
+  const needsPromo = piece.type === 'p' && destRank === promoRank;
+
+  state.premoveQueue.push({
     from: fromSq,
     to: normalizedTo,
-    promotion: 'q'
-  };
+    promotion: needsPromo ? 'q' : undefined,
+    pieceType: piece.type,
+    pieceCode: `${piece.color}${piece.type.toUpperCase()}`
+  });
   state.premoveSelectedSq = null;
   state.premoveTargets = [];
+
+  rebuildVirtualPremoveState();
   audio.playPremoveQueue();
-  syncBoardInteractiveHighlights();
+  renderBoard();
   renderLiveHeader();
   return true;
 }
@@ -1032,38 +1277,46 @@ function commitMove({ from, to, promotion, isPremove = false }) {
   });
 
   if (over) {
-    state.premove = null;
+    state.premoveQueue = [];
+    rebuildVirtualPremoveState();
     concludeGameFromBoardRules();
   } else {
-    // If the bot just completed its move and the player has a queued pre-move,
-    // immediately validate and execute it (~0ms clock deduction) or auto-cancel if illegal!
+    // If the bot just completed its move and the player has queued pre-move(s),
+    // dequeue ONLY the first pre-move (shift) and validate against the real chess.js board!
     if (
       state.matchActive &&
       moveObj.color !== state.playerColor &&
       state.chess.turn() === state.playerColor &&
-      state.premove
+      state.premoveQueue.length > 0
     ) {
-      const queued = state.premove;
-      state.premove = null;
+      const nextPremove = state.premoveQueue.shift();
 
       const legalNow = state.chess
-        .moves({ square: queued.from, verbose: true })
-        .filter((m) => m.to === queued.to);
+        .moves({ square: nextPremove.from, verbose: true })
+        .filter((m) => m.to === nextPremove.to);
 
       if (legalNow.length > 0) {
-        // Reset clock tick timestamp so ~0ms is deducted for an executed pre-move
+        // Reset clock tick timestamp so ~0ms is deducted for an executed pre-move,
+        // while keeping any remaining items in state.premoveQueue intact for subsequent turns!
         lastClockTickPerf = performance.now();
         const needsPromo = legalNow.some((m) => Boolean(m.promotion));
         commitMove({
-          from: queued.from,
-          to: queued.to,
-          promotion: needsPromo ? queued.promotion || 'q' : undefined,
+          from: nextPremove.from,
+          to: nextPremove.to,
+          promotion: needsPromo ? nextPremove.promotion || 'q' : undefined,
           isPremove: true
         });
         return moveObj;
       }
-      // Otherwise pre-move was rendered illegal -> state.premove is already cleared cleanly
+
+      // Illegal (check, blocked path, or captured piece) -> flush entire remaining premoveQueue!
+      state.premoveQueue = [];
+      state.premoveSelectedSq = null;
+      state.premoveTargets = [];
     }
+
+    // Keep virtual board state synchronized with current state.chess + any remaining premoveQueue
+    rebuildVirtualPremoveState();
 
     if (state.showLiveEval && state.chess.turn() === state.playerColor) {
       updateOptionalLiveEval();
@@ -1351,6 +1604,7 @@ async function launchGameReview() {
   if (state.matchActive && !state.gameOver) {
     state.matchActive = false;
     state.aiThinking = false;
+    clearPremoveQueue({ render: false, playSound: false });
     stopClockLoop();
     engine.abortActiveTasks();
     state.gameOver = {
@@ -1631,6 +1885,11 @@ function syncBoardInteractiveHighlights() {
 
   const interactive = canUserMoveNow();
   const canPremove = canUserQueuePremoveNow();
+  const vState = canPremove ? ensureVirtualPremoveState() : null;
+  const highlightedPremoveSquares =
+    canPremove && vState && state.premoveQueue.length > 0
+      ? vState.highlightedSquares
+      : null;
   const premoveTargetSet = new Set(state.premoveTargets);
   const activeTurn = state.chess.turn();
 
@@ -1641,7 +1900,7 @@ function syncBoardInteractiveHighlights() {
     const hasPiece = pieceColor.length > 0;
 
     const isPremoveSq = Boolean(
-      canPremove && state.premove && (state.premove.from === sq || state.premove.to === sq)
+      highlightedPremoveSquares && highlightedPremoveSquares.has(sq)
     );
     const isPremoveSelected = Boolean(canPremove && state.premoveSelectedSq === sq);
     const isSelected = state.selectedSquare === sq;
@@ -1708,6 +1967,8 @@ function renderBoard() {
 
   const interactive = canUserMoveNow();
   const canPremove = canUserQueuePremoveNow();
+  const showVirtualPremoves = Boolean(canPremove && state.premoveQueue.length > 0);
+  const vState = showVirtualPremoves ? ensureVirtualPremoveState() : null;
   const premoveTargetSet = new Set(state.premoveTargets);
   const frag = document.createDocumentFragment();
 
@@ -1718,23 +1979,22 @@ function renderBoard() {
       const rankNum = parseInt(sq[1], 10);
       const boardRow = 8 - rankNum;
       const boardCol = fileIdx;
-      const piece = board[boardRow][boardCol];
+      const realPiece = board[boardRow][boardCol];
+      const displayPiece = showVirtualPremoves
+        ? vState.virtualMap.get(sq) || null
+        : realPiece;
 
       const isLight = (fileIdx + rankNum) % 2 === 1;
       const sqEl = document.createElement('div');
       sqEl.className = `square ${isLight ? 'sq-light' : 'sq-dark'}`;
       sqEl.dataset.square = sq;
-      sqEl.dataset.pieceColor = piece ? piece.color : '';
+      sqEl.dataset.pieceColor = displayPiece ? displayPiece.color : '';
       sqEl.setAttribute('role', 'gridcell');
 
       if (snap.lastMove && (snap.lastMove.from === sq || snap.lastMove.to === sq)) {
         sqEl.classList.add('sq-last-move');
       }
-      if (
-        canPremove &&
-        state.premove &&
-        (state.premove.from === sq || state.premove.to === sq)
-      ) {
+      if (showVirtualPremoves && vState.highlightedSquares.has(sq)) {
         sqEl.classList.add('sq-premove');
       }
       if (canPremove && state.premoveSelectedSq === sq) {
@@ -1755,7 +2015,7 @@ function renderBoard() {
         sqEl.classList.add(isCapture ? 'sq-legal-capture' : 'sq-legal-move');
         sqEl.classList.add('can-interact');
       } else if (canPremove && premoveTargetSet.has(sq)) {
-        sqEl.classList.add(piece ? 'sq-premove-capture' : 'sq-premove-move');
+        sqEl.classList.add(displayPiece ? 'sq-premove-capture' : 'sq-premove-move');
         sqEl.classList.add('can-interact');
       }
 
@@ -1786,15 +2046,48 @@ function renderBoard() {
         sqEl.appendChild(fSpan);
       }
 
-      if (piece) {
-        const code = `${piece.color}${piece.type.toUpperCase()}`;
+      if (displayPiece) {
+        const code = `${displayPiece.color}${displayPiece.type.toUpperCase()}`;
+        const isMovedPreview = Boolean(showVirtualPremoves && displayPiece.movedByPremove);
         if (
-          (interactive && piece.color === state.chess.turn()) ||
-          (canPremove && piece.color === state.playerColor)
+          (interactive && displayPiece.color === state.chess.turn()) ||
+          (canPremove && displayPiece.color === state.playerColor)
         ) {
           sqEl.classList.add('can-interact');
         }
-        sqEl.appendChild(createPieceSvgEl(code, 'piece-svg'));
+        if (isMovedPreview) {
+          const ringEl = document.createElement('span');
+          ringEl.className = 'sq-premove-ring';
+          ringEl.setAttribute('aria-hidden', 'true');
+          sqEl.appendChild(ringEl);
+          sqEl.appendChild(createPieceSvgEl(code, 'piece-svg piece-premove-preview'));
+        } else {
+          sqEl.appendChild(createPieceSvgEl(code, 'piece-svg'));
+        }
+      } else if (
+        showVirtualPremoves &&
+        realPiece &&
+        realPiece.color === state.playerColor
+      ) {
+        // Dim/ghost the piece on its vacated original square so the player sees both origin and target
+        const originCode = `${realPiece.color}${realPiece.type.toUpperCase()}`;
+        sqEl.appendChild(
+          createPieceSvgEl(originCode, 'piece-svg piece-premove-origin-ghost')
+        );
+      }
+
+      // Multi-premove sequential queue index badge (1, 2, 3...) when > 1 pre-moves are queued
+      if (
+        showVirtualPremoves &&
+        state.premoveQueue.length > 1 &&
+        vState.stepBadgesBySquare.has(sq)
+      ) {
+        const steps = vState.stepBadgesBySquare.get(sq);
+        const stepBadge = document.createElement('span');
+        stepBadge.className = 'sq-premove-badge';
+        stepBadge.setAttribute('aria-hidden', 'true');
+        stepBadge.textContent = steps.join(',');
+        sqEl.appendChild(stepBadge);
       }
 
       // On-square Chess.com-style classification badge
@@ -1977,7 +2270,15 @@ function setupBoardInteractions() {
   window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
   dom.board.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    clearPremove(true);
+    if (state.drag.active) {
+      releaseActiveDragState();
+    }
+    clearPremoveQueue({ render: true, playSound: true });
+    if (state.selectedSquare) {
+      state.selectedSquare = null;
+      state.legalTargetsFromSelected = [];
+      syncBoardInteractiveHighlights();
+    }
   });
 
   // Prevent touch drag on the chessboard from scrolling the page or triggering iOS pull-to-refresh
@@ -2079,10 +2380,10 @@ function releaseActiveDragState() {
 function onBoardPointerDown(e) {
   if (!e.isPrimary) return;
 
-  // Right-click anywhere on the board immediately cancels any queued pre-move or selection
+  // Right-click anywhere on the board immediately cancels the entire premoveQueue or selection
   if (e.pointerType === 'mouse' && e.button === 2) {
     e.preventDefault();
-    clearPremove(true);
+    clearPremoveQueue({ render: true, playSound: true });
     if (state.selectedSquare) {
       state.selectedSquare = null;
       state.legalTargetsFromSelected = [];
@@ -2105,19 +2406,23 @@ function onBoardPointerDown(e) {
 
   const isTouchLike = e.pointerType === 'touch' || e.pointerType === 'pen';
 
-  // --- PRE-MOVE QUEUING MODE (while it is the bot's turn) ---
+  // --- MULTI-PREMOVE QUEUING MODE (while waiting on the bot's turn) ---
   if (!canUserMoveNow()) {
     if (!canUserQueuePremoveNow()) {
       return;
     }
 
-    const pieceOnSq = state.chess.get(sq);
-    const isFriendlyPiece = Boolean(pieceOnSq && pieceOnSq.color === state.playerColor);
+    const virtualPieceOnSq = getVirtualPieceAt(sq);
+    const isVirtualFriendlyPiece = Boolean(
+      virtualPieceOnSq && virtualPieceOnSq.color === state.playerColor
+    );
 
-    // 1) Tap-to-premove: execute immediately on pointerdown (with forgiving touch radius)
+    // 1) Tap-to-premove: check exact target square first (allows speculative recaptures on friendly squares),
+    // plus forgiving touch radius when not tapping directly on another friendly piece
     if (state.premoveSelectedSq) {
-      let premoveTargetSq = state.premoveTargets.includes(sq) ? sq : null;
-      if (!premoveTargetSq && isTouchLike && !isFriendlyPiece) {
+      let premoveTargetSq =
+        sq !== state.premoveSelectedSq && state.premoveTargets.includes(sq) ? sq : null;
+      if (!premoveTargetSq && isTouchLike && !isVirtualFriendlyPiece) {
         premoveTargetSq = findNearestTargetSquare(
           e.clientX,
           e.clientY,
@@ -2132,28 +2437,27 @@ function onBoardPointerDown(e) {
       }
     }
 
-    // 2) Touched/Clicked a friendly piece -> start pre-move selection & zero-lag drag
-    if (isFriendlyPiece) {
+    // 2) Touched/Clicked a friendly piece on the VIRTUAL board (including an already-moved preview piece!)
+    // -> keep existing premoveQueue intact so the player can chain multiple pre-moves!
+    if (isVirtualFriendlyPiece) {
       const wasAlreadyPremoveSelected = state.premoveSelectedSq === sq;
-      state.premove = null; // Clear old queued premove when initiating a new one
       state.premoveSelectedSq = sq;
-      state.premoveTargets = computePremoveTargets(state.chess, sq, state.playerColor);
+      state.premoveTargets = computeVirtualPremoveTargets(sq);
 
       beginPiecePointerDrag({
         e,
         sq,
-        piece: pieceOnSq,
+        piece: virtualPieceOnSq,
         isPremoveDrag: true,
         wasAlreadySelected: wasAlreadyPremoveSelected,
         boardRect
       });
       syncBoardInteractiveHighlights();
-      renderLiveHeader();
       return;
     }
 
-    // 3) Touched/Clicked an empty square or enemy piece -> cancel queued pre-move cleanly
-    clearPremove(true);
+    // 3) Touched/Clicked an empty non-target square (or enemy non-target square) -> clear entire premoveQueue!
+    clearPremoveQueue({ render: true, playSound: true });
     return;
   }
 
@@ -2288,7 +2592,7 @@ function onWindowPointerUp(e) {
   // Handle completing a Pre-move drag/tap
   if (dragInfo.isPremoveDrag) {
     if (!canUserQueuePremoveNow()) {
-      clearPremove(true);
+      clearPremoveQueue({ render: true, playSound: false });
       return;
     }
     if (
@@ -2316,7 +2620,9 @@ function onWindowPointerUp(e) {
       return;
     }
     if (dropSq === dragInfo.originSq && dragInfo.wasAlreadySelected && !dragInfo.moved) {
-      clearPremove(true);
+      state.premoveSelectedSq = null;
+      state.premoveTargets = [];
+      syncBoardInteractiveHighlights();
       return;
     }
     syncBoardInteractiveHighlights();
@@ -2532,9 +2838,15 @@ function renderLiveHeader() {
       state.chess.turn() === 'w' ? 'White to move' : 'Black to move';
   }
 
-  // Pre-move queued banner
-  if (canUserQueuePremoveNow() && state.premove) {
-    dom.premoveBannerText.textContent = `Pre-move queued: ${state.premove.from} → ${state.premove.to}`;
+  // Multi-premove queued banner
+  if (canUserQueuePremoveNow() && state.premoveQueue.length > 0) {
+    if (state.premoveQueue.length === 1) {
+      const pm = state.premoveQueue[0];
+      dom.premoveBannerText.textContent = `Pre-move queued: ${pm.from} → ${pm.to}`;
+    } else {
+      const chain = state.premoveQueue.map((pm) => `${pm.from}→${pm.to}`).join(' • ');
+      dom.premoveBannerText.textContent = `Pre-moves (${state.premoveQueue.length}): ${chain}`;
+    }
     dom.premoveBanner.classList.remove('hidden');
   } else {
     dom.premoveBanner.classList.add('hidden');
@@ -3039,7 +3351,9 @@ function bindUiControls() {
     renderPlayerCards();
   });
 
-  dom.btnCancelPremove.addEventListener('click', () => clearPremove(true));
+  dom.btnCancelPremove.addEventListener('click', () =>
+    clearPremoveQueue({ render: true, playSound: true })
+  );
 
   dom.btnFlip.addEventListener('click', () => {
     state.orientation = state.orientation === 'w' ? 'b' : 'w';
@@ -3177,10 +3491,17 @@ function bindUiControls() {
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
     if (e.key === 'Escape') {
+      if (state.drag.active) {
+        releaseActiveDragState();
+      }
       if (!dom.themePopover.classList.contains('hidden')) {
         closeThemePopover();
-      } else if (state.premove || state.premoveSelectedSq) {
-        clearPremove(true);
+      } else if (state.premoveQueue.length > 0 || state.premoveSelectedSq) {
+        clearPremoveQueue({ render: true, playSound: true });
+      } else if (state.selectedSquare) {
+        state.selectedSquare = null;
+        state.legalTargetsFromSelected = [];
+        syncBoardInteractiveHighlights();
       } else if (state.promotionPending) {
         closePromotionModal();
       } else if (!dom.gameoverOverlay.classList.contains('hidden')) {
