@@ -281,14 +281,49 @@ function computeSeeGainOnSquare(chessInstance, targetSq, depth = 0) {
  * offered/given up compared to before the move, excluding simple promotions, defended pieces,
  * equal trades/recaptures, and two-square equal/winning piece trades).
  */
+function computeMaterialBalanceFromFen(fen, color) {
+  if (!fen || typeof fen !== 'string') return 0;
+  const placement = fen.split(' ')[0] || '';
+  let score = 0;
+  for (let i = 0; i < placement.length; i++) {
+    const ch = placement[i];
+    if (ch === '/' || (ch >= '1' && ch <= '8')) continue;
+    const lower = ch.toLowerCase();
+    if (lower === 'k') continue;
+    const val = PIECE_VALUES[lower] || 0;
+    const pColor = ch === lower ? 'b' : 'w';
+    score += pColor === color ? val : -val;
+  }
+  return score;
+}
+
+const SAC_PIECE_NAMES = {
+  q: 'Queen',
+  r: 'Rook',
+  b: 'Bishop',
+  n: 'Knight',
+  p: 'Pawn'
+};
+
 export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
-  const noSac = { isTrueSacrifice: false, isRookSacrifice: false, netSacrificed: 0 };
+  const noSac = {
+    isTrueSacrifice: false,
+    isRookSacrifice: false,
+    netSacrificed: 0,
+    materialBefore: 0,
+    materialAfter: 0,
+    sacrificedPiece: null,
+    sacrificedPieceName: null,
+    sacrificedSquare: null
+  };
   if (!move || move.promotion || !move.fenBefore || !move.fenAfter) {
     return noSac;
   }
 
-  let chessAfter;
+  let chessBefore = null;
+  let chessAfter = null;
   try {
+    chessBefore = new Chess(move.fenBefore);
     chessAfter = new Chess(move.fenAfter);
   } catch {
     return noSac;
@@ -299,6 +334,7 @@ export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
   }
 
   const moverColor = move.color;
+  const materialBefore = computeMaterialBalanceFromFen(move.fenBefore, moverColor);
   const capturedVal = move.captured ? PIECE_VALUES[move.captured] || 0 : 0;
   const bestReplyTo = bestReplyUci && bestReplyUci.length >= 4 ? bestReplyUci.slice(2, 4) : null;
 
@@ -317,10 +353,11 @@ export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
   }
   if (candidateSquares.size === 0) return noSac;
 
-  let chessBefore = null;
   let chessPrevOppTurn = null;
   let bestNetSacrificed = 0;
   let sacrificedRook = false;
+  let sacrificedPiece = null;
+  let sacrificedSquare = null;
 
   for (const sq of candidateSquares) {
     const victimPiece = chessAfter.get(sq);
@@ -412,6 +449,8 @@ export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
     if (effectiveNetSac >= 2) {
       if (effectiveNetSac > bestNetSacrificed) {
         bestNetSacrificed = effectiveNetSac;
+        sacrificedPiece = victimPiece.type;
+        sacrificedSquare = sq;
       }
       if (victimPiece.type === 'r') {
         sacrificedRook = true;
@@ -420,11 +459,19 @@ export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
   }
 
   if (bestNetSacrificed >= 2) {
-    return {
-      isTrueSacrifice: true,
-      isRookSacrifice: sacrificedRook,
-      netSacrificed: bestNetSacrificed
-    };
+    const materialAfter = materialBefore - bestNetSacrificed;
+    if (materialAfter < materialBefore) {
+      return {
+        isTrueSacrifice: true,
+        isRookSacrifice: sacrificedRook,
+        netSacrificed: bestNetSacrificed,
+        materialBefore,
+        materialAfter,
+        sacrificedPiece: sacrificedPiece || (sacrificedRook ? 'r' : null),
+        sacrificedPieceName: SAC_PIECE_NAMES[sacrificedPiece || (sacrificedRook ? 'r' : '')] || 'Piece',
+        sacrificedSquare
+      };
+    }
   }
   return noSac;
 }
@@ -4069,49 +4116,78 @@ function renderBoardArrows() {
         const followFromTo =
           followUpUci && followUpUci.length >= 4 ? followUpUci.slice(0, 4) : null;
 
-        // 1) Red arrow (#ef4444) for played Mistake or Blunder (amber for Inaccuracy)
-        if (clsKey === 'mistake' || clsKey === 'blunder') {
-          arrows.push({
-            from: mv.from,
-            to: mv.to,
-            color: '#ef4444',
-            opacity: 0.82,
-            shaftHalf: 7.5
-          });
-        } else if (clsKey === 'inaccuracy' && bestFromTo && bestFromTo !== playedFromTo) {
-          arrows.push({
-            from: mv.from,
-            to: mv.to,
-            color: '#eab308',
-            opacity: 0.72,
-            shaftHalf: 7
-          });
-        }
+        // Brilliant (!!): draw full multi-move tactical PV1 sequence on the board
+        if (clsKey === 'brilliant' && Array.isArray(mv.bestPvUci) && mv.bestPvUci.length > 0) {
+          const brilliantPalette = [
+            { color: '#06b6d4', opacity: 0.94, shaftHalf: 9.5 }, // 1. Brilliant sacrifice
+            { color: '#f43f5e', opacity: 0.84, shaftHalf: 7.5 }, // 2. Opponent best reply / acceptance
+            { color: '#22d3ee', opacity: 0.9, shaftHalf: 8.5 },  // 3. Punishing tactical strike
+            { color: '#a855f7', opacity: 0.76, shaftHalf: 6.5 }, // 4. Forced defense
+            { color: '#22c55e', opacity: 0.86, shaftHalf: 7.5 }  // 5. Decisive / mate finisher
+          ];
+          const seenPairs = new Set();
+          const maxSteps = Math.min(mv.bestPvUci.length, brilliantPalette.length);
+          for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+            const uciStep = mv.bestPvUci[stepIdx];
+            if (!uciStep || uciStep.length < 4) continue;
+            const pairKey = uciStep.slice(0, 4);
+            if (seenPairs.has(pairKey)) continue;
+            seenPairs.add(pairKey);
+            const style = brilliantPalette[stepIdx];
+            arrows.push({
+              from: pairKey.slice(0, 2),
+              to: pairKey.slice(2, 4),
+              color: style.color,
+              opacity: style.opacity,
+              shaftHalf: style.shaftHalf,
+              stepBadge: stepIdx + 1
+            });
+          }
+        } else {
+          // 1) Red arrow (#ef4444) for played Mistake or Blunder (amber for Inaccuracy)
+          if (clsKey === 'mistake' || clsKey === 'blunder') {
+            arrows.push({
+              from: mv.from,
+              to: mv.to,
+              color: '#ef4444',
+              opacity: 0.82,
+              shaftHalf: 7.5
+            });
+          } else if (clsKey === 'inaccuracy' && bestFromTo && bestFromTo !== playedFromTo) {
+            arrows.push({
+              from: mv.from,
+              to: mv.to,
+              color: '#eab308',
+              opacity: 0.72,
+              shaftHalf: 7
+            });
+          }
 
-        // 2) Green arrow (#22c55e) for Stockfish's bestMove (pv[0])
-        if (bestFromTo) {
-          arrows.push({
-            from: bestFromTo.slice(0, 2),
-            to: bestFromTo.slice(2, 4),
-            color: '#22c55e',
-            opacity: 0.9,
-            shaftHalf: 9
-          });
-        }
+          // 2) Green arrow (#22c55e) for Stockfish's bestMove (pv[0])
+          if (bestFromTo) {
+            arrows.push({
+              from: bestFromTo.slice(0, 2),
+              to: bestFromTo.slice(2, 4),
+              color: '#22c55e',
+              opacity: 0.9,
+              shaftHalf: 9
+            });
+          }
 
-        // 3) Purple follow-up arrow (#a855f7) for the next move in Stockfish's PV (pv[1])
-        if (
-          followFromTo &&
-          followFromTo !== bestFromTo &&
-          followFromTo !== playedFromTo
-        ) {
-          arrows.push({
-            from: followFromTo.slice(0, 2),
-            to: followFromTo.slice(2, 4),
-            color: '#a855f7',
-            opacity: 0.78,
-            shaftHalf: 7.5
-          });
+          // 3) Purple follow-up arrow (#a855f7) for the next move in Stockfish's PV (pv[1])
+          if (
+            followFromTo &&
+            followFromTo !== bestFromTo &&
+            followFromTo !== playedFromTo
+          ) {
+            arrows.push({
+              from: followFromTo.slice(0, 2),
+              to: followFromTo.slice(2, 4),
+              color: '#a855f7',
+              opacity: 0.78,
+              shaftHalf: 7.5
+            });
+          }
         }
       }
     }
@@ -4162,7 +4238,44 @@ function renderBoardArrows() {
   for (const arr of arrows) {
     const poly = buildArrowPolygonElement(arr);
     if (poly) dom.arrowsSvg.appendChild(poly);
+    if (arr.stepBadge) {
+      const badge = buildArrowStepBadgeElement(arr);
+      if (badge) dom.arrowsSvg.appendChild(badge);
+    }
   }
+}
+
+function buildArrowStepBadgeElement({ from, to, color, stepBadge }) {
+  if (!from || !to || from === to || !stepBadge) return null;
+  const p1 = sqToSvgCenter(from);
+  const p2 = sqToSvgCenter(to);
+  const mx = p1.x + (p2.x - p1.x) * 0.56;
+  const my = p1.y + (p2.y - p1.y) * 0.56;
+
+  const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  g.setAttribute('filter', 'url(#arrow-shadow)');
+
+  const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  circle.setAttribute('cx', mx.toFixed(1));
+  circle.setAttribute('cy', my.toFixed(1));
+  circle.setAttribute('r', '14');
+  circle.setAttribute('fill', '#0f172a');
+  circle.setAttribute('stroke', color);
+  circle.setAttribute('stroke-width', '3');
+  g.appendChild(circle);
+
+  const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  txt.setAttribute('x', mx.toFixed(1));
+  txt.setAttribute('y', (my + 5).toFixed(1));
+  txt.setAttribute('text-anchor', 'middle');
+  txt.setAttribute('fill', '#ffffff');
+  txt.setAttribute('font-size', '15');
+  txt.setAttribute('font-weight', '800');
+  txt.setAttribute('font-family', 'Inter, system-ui, sans-serif');
+  txt.textContent = String(stepBadge);
+  g.appendChild(txt);
+
+  return g;
 }
 
 function sqToSvgCenter(sq) {
@@ -5348,7 +5461,8 @@ function renderClassificationBreakdown(summary) {
       : summary.b[item.key];
 
     const pill = document.createElement('div');
-    pill.className = 'cls-stat-pill';
+    const isBrilliantHighlight = item.key === 'brilliant' && (wCount > 0 || bCount > 0);
+    pill.className = `cls-stat-pill${isBrilliantHighlight ? ' cls-stat-brilliant-active' : ''}`;
     pill.title = `${item.title} (White / Black)`;
     pill.innerHTML = `
       <span class="cls-stat-head ${item.cls}">${item.sym}</span>
@@ -5482,7 +5596,17 @@ function renderCoachInsight(res) {
     ].filter(Boolean);
     subhint = parts.join(' • ');
   } else if (cls.key === 'brilliant') {
-    subhint = ['True material sacrifice', bestLineHint, srcTag].filter(Boolean).join(' • ');
+    const bm = mv.brilliantMeta || {};
+    const pieceLabel = bm.sacrificedPieceName || (mv.isRookSacrifice ? 'Rook' : 'piece');
+    const netPts = bm.netSacrificed || 2;
+    const payoffDesc = bm.leadsToForcedMate
+      ? `accepting the ${pieceLabel} sacrifice walks straight into a forced mate in ${bm.mateIn}!`
+      : `accepting the ${pieceLabel} sacrifice (-${netPts} material) gets crushed (${mv.evalAfter.evalLabel})!`;
+    dom.coachDetail.textContent = `${mv.coachLine || 'BRILLIANT!!'} Sacrifices the ${pieceLabel} — ${payoffDesc}`;
+    const punishLine = mv.bestPvLineText
+      ? `Forced punishment line: ${mv.bestPvLineText}`
+      : bestLineHint;
+    subhint = [punishLine, srcTag].filter(Boolean).join(' • ');
   } else if (cls.key === 'book') {
     subhint = [`Opening Theory${res.openingName ? ` (${res.openingName})` : ''}`, srcTag]
       .filter(Boolean)
@@ -5533,7 +5657,8 @@ function renderAnnotatedMoveHistory(classifiedMoves) {
 function createAnnotatedMoveCell(mv) {
   const cell = document.createElement('div');
   const cls = mv.classification;
-  cell.className = `move-cell ${state.viewPly === mv.ply ? 'active-ply' : ''}`;
+  const brilliantClass = cls.key === 'brilliant' ? ' move-cell-brilliant' : '';
+  cell.className = `move-cell${brilliantClass} ${state.viewPly === mv.ply ? 'active-ply' : ''}`;
   cell.innerHTML = `
     <span class="move-cell-left">
       <span class="cls-chip-mini cls-${cls.key}">${cls.symbol}</span>

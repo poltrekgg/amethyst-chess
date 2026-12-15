@@ -1367,10 +1367,15 @@ export class StockfishEngine {
       );
 
       // Strict True-Sacrifice Detection for Brilliant (!!) & Rook Sacrifice:
-      // Must leave a non-pawn piece (N, B, R, Q) genuinely hanging/en prise or give up >= 2 net material
-      // after immediate recapture (excluding promotions and simple equal trades/recaptures).
+      // 1) Material Sacrifice: leaves a non-pawn piece (N, B, R, Q) genuinely en prise / loses
+      //    immediate material (materialAfter < materialBefore by >= 2 pts, not a simple recapture)
+      // 2) Matches pv1[0] (or within 15 cp) and leads to forced mate OR decisive advantage (>= +250 cp)
+      //    over a multi-move tactical sequence (pv1 length >= 3 plies)
+      // 3) Narrow winning path: pv1 outperforms pv2 by >= 150 cp (or finds forced mate pv2 misses)
+      // 4) Not garbage-time: baseline evalBefore is within [-300 cp, +550 cp]
       let isTrueSacrifice = false;
       let isTrueRookSacrifice = false;
+      let sacrificeInfo = null;
 
       if (!move.promotion && !deliveredCheckmate && !inLocalBook && idx >= 4) {
         if (typeof sacrificeEvaluator === 'function') {
@@ -1384,6 +1389,7 @@ export class StockfishEngine {
           if (sacRes && sacRes.isTrueSacrifice && sacRes.netSacrificed >= 2) {
             isTrueSacrifice = true;
             isTrueRookSacrifice = Boolean(sacRes.isRookSacrifice);
+            sacrificeInfo = sacRes;
           }
         } else if (posAfterMeta.legalCaptures && posAfterMeta.legalCaptures.length > 0) {
           const capturedVal = move.captured ? PIECE_VALUES[move.captured] || 0 : 0;
@@ -1398,6 +1404,15 @@ export class StockfishEngine {
               victimVal - capturedVal >= 2
             ) {
               isTrueSacrifice = true;
+              const pNames = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
+              sacrificeInfo = {
+                isTrueSacrifice: true,
+                isRookSacrifice: cap.captured === 'r',
+                netSacrificed: victimVal - capturedVal,
+                sacrificedPiece: cap.captured,
+                sacrificedPieceName: pNames[cap.captured] || 'Piece',
+                sacrificedSquare: cap.to
+              };
               if (cap.captured === 'r') {
                 isTrueRookSacrifice = true;
               }
@@ -1406,11 +1421,50 @@ export class StockfishEngine {
         }
       }
 
-      // Brilliant (!!) gates: true sacrifice + best/near-best (playedBest or winPercentLoss <= 2%) + winning/equal eval
-      const soundSacrificeAccuracy =
-        playedBest || (winPercentLoss <= 2 && !missedForcedMate && !allowedNewMate);
-      const soundSacrificePosition =
-        moverCpAfter >= -50 && moverWinPctAfter >= 42 && !moverAllowedMate;
+      const moverMateAfter =
+        after.whiteMate !== null && after.whiteMate !== undefined
+          ? isWhite
+            ? after.whiteMate
+            : -after.whiteMate
+          : null;
+      const secondMoverHasMate = Boolean(
+        before.hasSecondPv &&
+          before.secondWhiteMate !== null &&
+          before.secondWhiteMate !== undefined &&
+          ((isWhite && before.secondWhiteMate > 0) || (!isWhite && before.secondWhiteMate < 0))
+      );
+
+      const pv1Length = Array.isArray(before.pv) ? before.pv.length : 0;
+      const matchesBestForBrilliant =
+        playedBest || (cpLoss <= 15 && !missedForcedMate && !allowedNewMate);
+      const leadsToForcedMate = Boolean(moverMateAfter !== null && moverMateAfter > 0);
+      const leadsToDecisiveGain = Boolean(
+        !leadsToForcedMate && moverCpAfter >= 250 && !moverAllowedMate
+      );
+      const hasMultiMovePayoff = pv1Length >= 3;
+      const uniqueNarrowContinuation = Boolean(
+        before.hasSecondPv &&
+          ((moverHadMate && !secondMoverHasMate) || (!moverHadMate && multiPvCpGap >= 150))
+      );
+      // When pv1 itself is a forced mate, use pv2's CP score as the pre-sacrifice baseline
+      // so forced-mate sacrifices from equal/sharp positions qualify while garbage-time mates do not.
+      const baselineEvalBefore =
+        moverHadMate && before.hasSecondPv ? secondMoverCp : moverCpBefore;
+      const notGarbageTime = Boolean(
+        baselineEvalBefore !== null &&
+          baselineEvalBefore <= 550 &&
+          baselineEvalBefore >= -300 &&
+          !(moverHadMate && secondMoverHasMate)
+      );
+
+      const qualifiesBrilliant = Boolean(
+        isTrueSacrifice &&
+          matchesBestForBrilliant &&
+          (leadsToForcedMate || leadsToDecisiveGain) &&
+          hasMultiMovePayoff &&
+          uniqueNarrowContinuation &&
+          notGarbageTime
+      );
 
       // Great Move (!) gates: played top move (or <= 2% Win% loss) when 2nd best loses > 150 cp
       const isOnlyGoodMoveMultiPv = Boolean(
@@ -1418,7 +1472,7 @@ export class StockfishEngine {
           secondMoverWinPct !== null &&
           secondMoverWinPct < 90 &&
           moverWinPctAfter >= 28 &&
-          multiPvCpGap > 150
+          (multiPvCpGap > 150 || (moverHadMate && !secondMoverHasMate))
       );
 
       const isMateBreakthroughFallback = Boolean(
@@ -1431,7 +1485,7 @@ export class StockfishEngine {
 
       let classification;
 
-      if (isTrueSacrifice && soundSacrificeAccuracy && soundSacrificePosition) {
+      if (qualifiesBrilliant) {
         classification = {
           key: 'brilliant',
           label: 'Brilliant',
@@ -1580,10 +1634,34 @@ export class StockfishEngine {
         coachLine = coachPicker.pick('best');
       }
 
+      const brilliantMeta =
+        classification.key === 'brilliant'
+          ? {
+              sacrificedPiece: sacrificeInfo?.sacrificedPiece || (isRookSacMove ? 'r' : null),
+              sacrificedPieceName:
+                sacrificeInfo?.sacrificedPieceName || (isRookSacMove ? 'Rook' : 'Piece'),
+              sacrificedSquare: sacrificeInfo?.sacrificedSquare || move.to,
+              netSacrificed: sacrificeInfo?.netSacrificed || 2,
+              materialBefore:
+                typeof sacrificeInfo?.materialBefore === 'number'
+                  ? sacrificeInfo.materialBefore
+                  : null,
+              materialAfter:
+                typeof sacrificeInfo?.materialAfter === 'number'
+                  ? sacrificeInfo.materialAfter
+                  : null,
+              leadsToForcedMate,
+              mateIn: leadsToForcedMate ? moverMateAfter : null,
+              decisiveEvalLabel: after.evalLabel,
+              multiPvCpGap
+            }
+          : null;
+
       classifiedMoves.push({
         ...move,
         classification,
         isRookSacrifice: isRookSacMove,
+        brilliantMeta,
         deliveredCheckmate,
         coachCategory,
         coachLine,
