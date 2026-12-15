@@ -7,12 +7,7 @@
  *    full PV line storage, and strict Win-Probability / Accuracy calculations.
  */
 
-const STOCKFISH_CDNS = [
-  'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js',
-  'https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js',
-  './stockfish.js'
-];
-
+export const LOCAL_STOCKFISH_WORKER_URL = './lib/stockfish.js';
 export const ENGINE_THREADS = 1;
 export const ENGINE_HASH_MB = 32;
 export const LOCAL_ANALYSIS_MOVETIME_MS = 450;
@@ -649,8 +644,8 @@ export class StockfishEngine {
   }
 
   /**
-   * Spawns Stockfish inside a Blob Web Worker so cross-origin CDN loading
-   * works cleanly on any static server without freezing the main UI thread.
+   * Spawns the self-contained local Stockfish Web Worker from `./lib/stockfish.js`
+   * (same-origin, zero external network requests, zero CORS / SharedArrayBuffer requirements).
    */
   async init() {
     if (this.ready && this.worker) return true;
@@ -661,74 +656,86 @@ export class StockfishEngine {
   }
 
   async _doInit() {
-    this._emitStatus('loading', 'Loading Stockfish Worker...');
+    this._emitStatus('loading', 'Loading Stockfish Engine...');
 
-    let lastErr = null;
-    for (const cdnUrl of STOCKFISH_CDNS) {
-      try {
-        const worker = await this._createWorkerFromCdn(cdnUrl);
-        await this._handshakeWorker(worker);
-        this.worker = worker;
-        this.worker.onmessage = (e) => {
-          const line = typeof e.data === 'string' ? e.data.trim() : '';
-          if (!line) return;
-          for (const fn of Array.from(this._listeners)) {
-            fn(line);
-          }
-        };
-        this.ready = true;
-        this._emitStatus('ready', 'Stockfish 10 Ready');
-        return true;
-      } catch (err) {
-        lastErr = err;
-        console.warn(`Stockfish load failed from ${cdnUrl}:`, err);
-      }
+    try {
+      const worker = await this._createLocalWorker(LOCAL_STOCKFISH_WORKER_URL);
+      await this._handshakeWorker(worker);
+      this.worker = worker;
+      this.worker.onmessage = (e) => {
+        const line = typeof e.data === 'string' ? e.data.trim() : '';
+        if (!line) return;
+        for (const fn of Array.from(this._listeners)) {
+          fn(line);
+        }
+      };
+      this.worker.onerror = (err) => {
+        console.error('Stockfish Worker runtime error:', err);
+        this.ready = false;
+        this.initializing = null;
+        this._searching = false;
+        this._emitStatus('error', 'Engine worker interrupted');
+      };
+      this.ready = true;
+      this._emitStatus('ready', 'Stockfish 10 Ready');
+      return true;
+    } catch (err) {
+      console.error(`Stockfish local worker load failed (${LOCAL_STOCKFISH_WORKER_URL}):`, err);
+      this.ready = false;
+      this.worker = null;
+      this.initializing = null;
+      this._emitStatus('error', 'Engine unavailable (reload page)');
+      throw err || new Error('Failed to load local Stockfish Web Worker');
     }
-
-    this.initializing = null;
-    this._emitStatus('error', 'Engine unavailable (check network)');
-    throw lastErr || new Error('Failed to load Stockfish Web Worker');
   }
 
-  async _createWorkerFromCdn(cdnUrl) {
-    // Strategy 1: Fetch source via CORS and instantiate a self-contained Blob Worker
-    try {
-      const response = await fetch(cdnUrl, { mode: 'cors' });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const scriptText = await response.text();
-      const blob = new Blob([scriptText], { type: 'application/javascript' });
-      const blobUrl = URL.createObjectURL(blob);
-      const worker = new Worker(blobUrl);
-      // Revoke after short tick so worker finishes booting script cleanly
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
-      return worker;
-    } catch (fetchErr) {
-      // Strategy 2: Fallback to importScripts inside a Blob Worker
-      const bootstrap = `importScripts(${JSON.stringify(cdnUrl)});`;
-      const blob = new Blob([bootstrap], { type: 'application/javascript' });
-      const blobUrl = URL.createObjectURL(blob);
-      const worker = new Worker(blobUrl);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
-      return worker;
+  async _createLocalWorker(workerUrl) {
+    if (typeof Worker !== 'function') {
+      throw new Error('Web Workers are not supported in this browser.');
     }
+    return new Worker(workerUrl);
   }
 
   _handshakeWorker(worker) {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        worker.terminate();
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
         reject(new Error('Stockfish UCI handshake timed out'));
-      }, 10000);
+      }, 15000);
 
       let gotUciOk = false;
+      let threadsMax = 1;
+      let hashMin = 1;
+      let hashMax = 1024;
+      let hasHashOption = false;
+
       worker.onmessage = (e) => {
         const line = typeof e.data === 'string' ? e.data.trim() : '';
-        if (line === 'uciok') {
+        if (line.startsWith('option name Threads ')) {
+          const m = line.match(/\bmax\s+(\d+)/);
+          if (m) threadsMax = parseInt(m[1], 10) || 1;
+        } else if (line.startsWith('option name Hash ')) {
+          hasHashOption = true;
+          const mMin = line.match(/\bmin\s+(\d+)/);
+          const mMax = line.match(/\bmax\s+(\d+)/);
+          if (mMin) hashMin = parseInt(mMin[1], 10) || 1;
+          if (mMax) hashMax = parseInt(mMax[1], 10) || 1024;
+        } else if (line === 'uciok') {
           gotUciOk = true;
-          worker.postMessage(`setoption name Threads value ${ENGINE_THREADS}`);
-          worker.postMessage(`setoption name Hash value ${ENGINE_HASH_MB}`);
+          // Only send Threads option on multi-thread-capable builds:
+          // single-threaded Stockfish 10 asm.js (min 1 max 1) already defaults to 1
+          // and deadlocks if `setoption name Threads value 1` is sent.
+          if (threadsMax > 1) {
+            worker.postMessage(`setoption name Threads value ${ENGINE_THREADS}`);
+          }
+          if (!hasHashOption || hashMin !== hashMax) {
+            const clampedHash = Math.max(hashMin, Math.min(hashMax, ENGINE_HASH_MB));
+            worker.postMessage(`setoption name Hash value ${clampedHash}`);
+          }
           worker.postMessage(`setoption name MultiPV value ${LOCAL_ANALYSIS_MULTIPV}`);
           worker.postMessage('isready');
         } else if (line === 'readyok' && gotUciOk) {
@@ -738,8 +745,16 @@ export class StockfishEngine {
       };
       worker.onerror = (err) => {
         clearTimeout(timeout);
-        worker.terminate();
-        reject(err);
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(err && err.message ? err.message : 'Stockfish worker error')
+        );
       };
 
       worker.postMessage('uci');

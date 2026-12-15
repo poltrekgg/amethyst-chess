@@ -3537,7 +3537,7 @@ async function launchGameReview() {
     console.error('Post-game analysis error:', err);
     state.analysisRunning = false;
     dom.analysisProgressCard.classList.remove('is-active');
-    dom.analysisProgressText.textContent = 'Analysis failed — please check network/Stockfish.';
+    dom.analysisProgressText.textContent = 'Analysis failed — please reload and try again.';
   }
 }
 
