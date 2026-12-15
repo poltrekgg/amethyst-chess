@@ -1338,7 +1338,8 @@ body[data-theme='carbon'] .avatar-ai {
 }
 
 /* SVG Board Arrow Overlay */
-.board-arrows {
+.board-arrows,
+.board-arrows-svg {
   position: absolute;
   inset: 0;
   width: 100%;

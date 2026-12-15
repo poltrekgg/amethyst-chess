@@ -447,6 +447,58 @@ function convertUciToSan(fen, uci) {
   }
 }
 
+/**
+ * Converts a Stockfish UCI Principal Variation (`pv`) array into SAN notation via chess.js
+ * along with a compact move-numbered display line (e.g. "14. Rxd7 Rxd7 15. Rd1").
+ */
+function convertPvToSan(fen, pvUciArray, maxMoves = 6) {
+  if (!fen || !Array.isArray(pvUciArray) || pvUciArray.length === 0) {
+    return { sanMoves: [], formattedLine: '' };
+  }
+  const sanMoves = [];
+  const formattedTokens = [];
+  try {
+    const temp = new Chess(fen);
+    const fenParts = fen.trim().split(/\s+/);
+    let fullMoveNum = Math.max(1, parseInt(fenParts[5] || '1', 10) || 1);
+    const limit = Math.min(pvUciArray.length, Math.max(1, maxMoves));
+
+    for (let i = 0; i < limit; i++) {
+      const rawUci = pvUciArray[i];
+      if (!rawUci || rawUci.length < 4) break;
+      const curFen = temp.fen();
+      const normUci =
+        (typeof normalizeStandardUciMove === 'function'
+          ? normalizeStandardUciMove(curFen, rawUci)
+          : rawUci) || rawUci;
+      const turnBefore = temp.turn();
+      const mv = temp.move({
+        from: normUci.slice(0, 2),
+        to: normUci.slice(2, 4),
+        promotion: normUci.length > 4 ? normUci[4] : undefined
+      });
+      if (!mv) break;
+      sanMoves.push(mv.san);
+      if (turnBefore === 'w') {
+        formattedTokens.push(`${fullMoveNum}. ${mv.san}`);
+      } else {
+        if (i === 0) {
+          formattedTokens.push(`${fullMoveNum}... ${mv.san}`);
+        } else {
+          formattedTokens.push(mv.san);
+        }
+        fullMoveNum++;
+      }
+    }
+  } catch {
+    // Return partial PV converted so far
+  }
+  return {
+    sanMoves,
+    formattedLine: formattedTokens.join(' ')
+  };
+}
+
 function computeCapturedAndMaterial(fen) {
   const startCounts = { p: 8, n: 2, b: 2, r: 2, q: 1 };
   const current = {
@@ -605,6 +657,15 @@ const state = {
     hoverSq: null,
     boardRect: null,
     sqSize: 60
+  },
+
+  // Custom right-click tactical arrows drawn by user (cleared on left-click)
+  customArrows: [], // Array of { from, to, color }
+  rightDrag: {
+    active: false,
+    fromSq: null,
+    toSq: null,
+    boardRect: null
   },
 
   // UI tabs & Analysis state
@@ -2323,6 +2384,13 @@ function resetBoardState({
   if (state.drag && state.drag.active) {
     releaseActiveDragState();
   }
+  state.customArrows = [];
+  if (state.rightDrag) {
+    state.rightDrag.active = false;
+    state.rightDrag.fromSq = null;
+    state.rightDrag.toSq = null;
+    state.rightDrag.boardRect = null;
+  }
 
   state.chess = new Chess();
   state.isMultiplayer = isMultiplayer;
@@ -3417,7 +3485,7 @@ async function launchGameReview() {
   dom.analysisProgressCard.classList.add('is-active');
   dom.analysisProgressFill.style.width = '3%';
   dom.analysisProgressPct.textContent = '0%';
-  dom.analysisProgressText.textContent = `Analyzing position 1 / ${totalPositions} (Cloud / Stockfish)...`;
+  dom.analysisProgressText.textContent = `Analyzing position 1 / ${totalPositions} (Stockfish WASM)...`;
   dom.accWhiteVal.textContent = '...';
   dom.accBlackVal.textContent = '...';
   renderAll();
@@ -3427,21 +3495,16 @@ async function launchGameReview() {
       positions: state.positions,
       moves: state.moveRecords,
       uciToSanHelper: convertUciToSan,
+      pvToSanHelper: convertPvToSan,
       sacrificeEvaluator: evaluateMoveSacrifice,
       onProgress({
         current,
         total,
         percent,
-        source,
         depth,
         partialPositionEvals
       }) {
-        const engineLabel =
-          source === 'cloud'
-            ? `Cloud d${depth || 40}`
-            : source === 'stockfish'
-              ? `Stockfish d${depth || 15}`
-              : 'Cloud / Stockfish';
+        const engineLabel = depth > 0 ? `Stockfish d${depth}` : 'Stockfish WASM';
         dom.analysisProgressFill.style.width = `${Math.max(3, percent)}%`;
         dom.analysisProgressPct.textContent = `${percent}%`;
         dom.analysisProgressText.textContent = `Analyzing position ${Math.min(
@@ -3557,6 +3620,12 @@ function setViewPly(targetPly, playSound = false) {
   state.viewPly = clamped;
   state.selectedSquare = null;
   state.legalTargetsFromSelected = [];
+  state.customArrows = [];
+  if (state.rightDrag) {
+    state.rightDrag.active = false;
+    state.rightDrag.fromSq = null;
+    state.rightDrag.toSq = null;
+  }
 
   if (playSound) {
     if (movingForwardOne && clamped >= 1) {
@@ -3940,114 +4009,144 @@ function renderBoard() {
 }
 
 /**
- * Draws crisp SVG polygon arrows in Game Review Mode:
- * - Best engine move in vibrant green (#22c55e) or purple/cyan (#a855f7) for Great/Brilliant
- * - If player made an Inaccuracy/Mistake/Blunder, shows Played Move (yellow/orange/red) vs. Best Move (green)
+ * Draws crisp SVG tactical arrows on the chessboard (viewBox="0 0 800 800"), properly
+ * handling board flip (`state.orientation === 'b'`):
+ * - In Analysis / Review mode:
+ *   1) Green arrow (#22c55e) for Stockfish's bestMove (`pv[0]`)
+ *   2) Red arrow (#ef4444) for the played move if it was a Mistake or Blunder
+ *      (amber #eab308 for Inaccuracy when different from best)
+ *   3) Purple/Cyan follow-up arrow (#a855f7) for the next move in Stockfish's PV (`pv[1]`)
+ *      so multi-move tactics are immediately visible on the board
+ * - In any mode: custom user right-click drag arrows (cleared on left-click)
  */
 function renderBoardArrows() {
+  if (!dom.arrowsSvg) return;
   dom.arrowsSvg.innerHTML = '';
-
-  if (state.activeTab !== 'analysis' || !state.analysisResult) return;
 
   const arrows = [];
 
-  if (state.viewPly === 0) {
-    const startBest = state.analysisResult.positionEvals[0]?.bestMove;
-    if (startBest && startBest.length >= 4) {
-      const accentColor =
-        getComputedStyle(document.body).getPropertyValue('--purple-500').trim() || '#a855f7';
-      arrows.push({
-        from: startBest.slice(0, 2),
-        to: startBest.slice(2, 4),
-        color: accentColor,
-        opacity: 0.84,
-        shaftHalf: 8.5
-      });
-    }
-  } else {
-    const mv = state.analysisResult.moves[state.viewPly - 1];
-    if (!mv) return;
+  if (state.activeTab === 'analysis' && state.analysisResult) {
+    if (state.viewPly === 0) {
+      const startEv = state.analysisResult.positionEvals[0];
+      const startPv = Array.isArray(startEv?.pv) ? startEv.pv : [];
+      const startBest = startEv?.bestMove || startPv[0] || null;
+      const startFollowUp = startPv.length > 1 ? startPv[1] : null;
 
-    const clsKey = mv.classification.key;
-    const bestUci = mv.bestMoveUci;
-    const playedFromTo = `${mv.from}${mv.to}`;
-    const bestFromTo = bestUci ? bestUci.slice(0, 4) : null;
-
-    const isSuboptimal =
-      clsKey === 'inaccuracy' || clsKey === 'mistake' || clsKey === 'blunder';
-
-    if (isSuboptimal && bestFromTo && bestFromTo !== playedFromTo) {
-      const errColor =
-        clsKey === 'blunder'
-          ? '#ef4444'
-          : clsKey === 'mistake'
-            ? '#f97316'
-            : '#eab308';
-
-      // 1) Played mistake/blunder arrow
-      arrows.push({
-        from: mv.from,
-        to: mv.to,
-        color: errColor,
-        opacity: 0.78,
-        shaftHalf: 7
-      });
-
-      // 2) Best engine alternative suggestion arrow
-      arrows.push({
-        from: bestFromTo.slice(0, 2),
-        to: bestFromTo.slice(2, 4),
-        color: '#22c55e',
-        opacity: 0.9,
-        shaftHalf: 9
-      });
-    } else if (clsKey === 'good' && bestFromTo && bestFromTo !== playedFromTo) {
-      // 1) Subtle played Good move arrow
-      arrows.push({
-        from: mv.from,
-        to: mv.to,
-        color: '#84cc16',
-        opacity: 0.58,
-        shaftHalf: 6.5
-      });
-
-      // 2) Best engine suggestion arrow
-      arrows.push({
-        from: bestFromTo.slice(0, 2),
-        to: bestFromTo.slice(2, 4),
-        color: '#22c55e',
-        opacity: 0.88,
-        shaftHalf: 8.5
-      });
-    } else if (clsKey === 'brilliant' || clsKey === 'great') {
-      const accentColor =
-        getComputedStyle(document.body).getPropertyValue('--purple-500').trim() || '#a855f7';
-      arrows.push({
-        from: mv.from,
-        to: mv.to,
-        color: clsKey === 'brilliant' ? '#06b6d4' : accentColor,
-        opacity: 0.9,
-        shaftHalf: 9
-      });
-      if (bestFromTo && bestFromTo !== playedFromTo) {
+      if (startBest && startBest.length >= 4) {
         arrows.push({
-          from: bestFromTo.slice(0, 2),
-          to: bestFromTo.slice(2, 4),
+          from: startBest.slice(0, 2),
+          to: startBest.slice(2, 4),
           color: '#22c55e',
-          opacity: 0.8,
+          opacity: 0.88,
+          shaftHalf: 9
+        });
+      }
+      if (
+        startFollowUp &&
+        startFollowUp.length >= 4 &&
+        startFollowUp.slice(0, 4) !== (startBest ? startBest.slice(0, 4) : '')
+      ) {
+        arrows.push({
+          from: startFollowUp.slice(0, 2),
+          to: startFollowUp.slice(2, 4),
+          color: '#a855f7',
+          opacity: 0.78,
           shaftHalf: 7.5
         });
       }
-    } else if (bestFromTo) {
-      // Best / Book (or exact best played) -> show best engine suggestion arrow in green
-      arrows.push({
-        from: bestFromTo.slice(0, 2),
-        to: bestFromTo.slice(2, 4),
-        color: '#22c55e',
-        opacity: 0.86,
-        shaftHalf: 8.5
-      });
+    } else {
+      const mv = state.analysisResult.moves[state.viewPly - 1];
+      if (mv) {
+        const clsKey = mv.classification.key;
+        const bestUci = mv.bestMoveUci || (Array.isArray(mv.bestPvUci) ? mv.bestPvUci[0] : null);
+        const followUpUci =
+          mv.bestFollowUpUci ||
+          (Array.isArray(mv.bestPvUci) && mv.bestPvUci.length > 1 ? mv.bestPvUci[1] : null) ||
+          (Array.isArray(mv.afterPvUci) && mv.afterPvUci.length > 0 ? mv.afterPvUci[0] : null);
+
+        const playedFromTo = `${mv.from}${mv.to}`;
+        const bestFromTo = bestUci && bestUci.length >= 4 ? bestUci.slice(0, 4) : null;
+        const followFromTo =
+          followUpUci && followUpUci.length >= 4 ? followUpUci.slice(0, 4) : null;
+
+        // 1) Red arrow (#ef4444) for played Mistake or Blunder (amber for Inaccuracy)
+        if (clsKey === 'mistake' || clsKey === 'blunder') {
+          arrows.push({
+            from: mv.from,
+            to: mv.to,
+            color: '#ef4444',
+            opacity: 0.82,
+            shaftHalf: 7.5
+          });
+        } else if (clsKey === 'inaccuracy' && bestFromTo && bestFromTo !== playedFromTo) {
+          arrows.push({
+            from: mv.from,
+            to: mv.to,
+            color: '#eab308',
+            opacity: 0.72,
+            shaftHalf: 7
+          });
+        }
+
+        // 2) Green arrow (#22c55e) for Stockfish's bestMove (pv[0])
+        if (bestFromTo) {
+          arrows.push({
+            from: bestFromTo.slice(0, 2),
+            to: bestFromTo.slice(2, 4),
+            color: '#22c55e',
+            opacity: 0.9,
+            shaftHalf: 9
+          });
+        }
+
+        // 3) Purple follow-up arrow (#a855f7) for the next move in Stockfish's PV (pv[1])
+        if (
+          followFromTo &&
+          followFromTo !== bestFromTo &&
+          followFromTo !== playedFromTo
+        ) {
+          arrows.push({
+            from: followFromTo.slice(0, 2),
+            to: followFromTo.slice(2, 4),
+            color: '#a855f7',
+            opacity: 0.78,
+            shaftHalf: 7.5
+          });
+        }
+      }
     }
+  }
+
+  // 4) Custom user right-click drag arrows (available in Live & Analysis modes)
+  if (Array.isArray(state.customArrows)) {
+    for (const cArr of state.customArrows) {
+      if (cArr && cArr.from && cArr.to && cArr.from !== cArr.to) {
+        arrows.push({
+          from: cArr.from,
+          to: cArr.to,
+          color: cArr.color || '#f59e0b',
+          opacity: 0.86,
+          shaftHalf: 8.5
+        });
+      }
+    }
+  }
+
+  // 5) Live right-click drag preview arrow while holding right mouse button
+  if (
+    state.rightDrag &&
+    state.rightDrag.active &&
+    state.rightDrag.fromSq &&
+    state.rightDrag.toSq &&
+    state.rightDrag.fromSq !== state.rightDrag.toSq
+  ) {
+    arrows.push({
+      from: state.rightDrag.fromSq,
+      to: state.rightDrag.toSq,
+      color: '#f59e0b',
+      opacity: 0.6,
+      shaftHalf: 8.5
+    });
   }
 
   if (arrows.length === 0) return;
@@ -4132,15 +4231,6 @@ function setupBoardInteractions() {
   window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
   dom.board.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    if (state.drag.active) {
-      releaseActiveDragState();
-    }
-    clearPremoveQueue({ render: true, playSound: true });
-    if (state.selectedSquare) {
-      state.selectedSquare = null;
-      state.legalTargetsFromSelected = [];
-      syncBoardInteractiveHighlights();
-    }
   });
 
   // Prevent touch drag on the chessboard from scrolling the page or triggering iOS pull-to-refresh
@@ -4239,22 +4329,49 @@ function releaseActiveDragState() {
   dom.dragGhost.classList.add('hidden');
 }
 
+function toggleCustomBoardArrow(fromSq, toSq) {
+  if (!fromSq || !toSq || fromSq === toSq) return;
+  const idx = state.customArrows.findIndex((a) => a.from === fromSq && a.to === toSq);
+  if (idx !== -1) {
+    state.customArrows.splice(idx, 1);
+  } else {
+    state.customArrows.push({ from: fromSq, to: toSq, color: '#f59e0b' });
+  }
+  renderBoardArrows();
+}
+
 function onBoardPointerDown(e) {
   if (!e.isPrimary) return;
 
-  // Right-click anywhere on the board immediately cancels the entire premoveQueue or selection
+  // Right-click on the board: start custom arrow drag (single right-click cancels premoves on pointerup)
   if (e.pointerType === 'mouse' && e.button === 2) {
     e.preventDefault();
-    clearPremoveQueue({ render: true, playSound: true });
+    if (state.drag.active) {
+      releaseActiveDragState();
+    }
     if (state.selectedSquare) {
       state.selectedSquare = null;
       state.legalTargetsFromSelected = [];
       syncBoardInteractiveHighlights();
     }
+    const rRect = dom.board.getBoundingClientRect();
+    const startSq = squareFromClientPoint(e.clientX, e.clientY, rRect, 0);
+    state.rightDrag = {
+      active: true,
+      fromSq: startSq,
+      toSq: startSq,
+      boardRect: rRect
+    };
     return;
   }
 
   if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+  // Any left-click or tap on the board clears custom right-click arrows
+  if (state.customArrows.length > 0) {
+    state.customArrows = [];
+    renderBoardArrows();
+  }
 
   if (e.cancelable) {
     e.preventDefault();
@@ -4375,6 +4492,19 @@ function onBoardPointerDown(e) {
 }
 
 function onWindowPointerMove(e) {
+  if (state.rightDrag && state.rightDrag.active) {
+    const rect =
+      state.rightDrag.boardRect && state.rightDrag.boardRect.width > 0
+        ? state.rightDrag.boardRect
+        : dom.board.getBoundingClientRect();
+    const overSq = squareFromClientPoint(e.clientX, e.clientY, rect, 0);
+    if (overSq !== state.rightDrag.toSq) {
+      state.rightDrag.toSq = overSq;
+      renderBoardArrows();
+    }
+    return;
+  }
+
   if (!state.drag.active) return;
   if (
     state.drag.pointerId !== null &&
@@ -4417,6 +4547,13 @@ function onWindowPointerMove(e) {
 }
 
 function onWindowPointerCancel(e) {
+  if (state.rightDrag && state.rightDrag.active) {
+    state.rightDrag.active = false;
+    state.rightDrag.fromSq = null;
+    state.rightDrag.toSq = null;
+    state.rightDrag.boardRect = null;
+    renderBoardArrows();
+  }
   if (!state.drag.active) return;
   if (
     state.drag.pointerId !== null &&
@@ -4430,6 +4567,29 @@ function onWindowPointerCancel(e) {
 }
 
 function onWindowPointerUp(e) {
+  if (state.rightDrag && state.rightDrag.active && (e.button === 2 || e.pointerType === 'mouse')) {
+    const rd = { ...state.rightDrag };
+    state.rightDrag.active = false;
+    state.rightDrag.fromSq = null;
+    state.rightDrag.toSq = null;
+    state.rightDrag.boardRect = null;
+
+    const rect =
+      rd.boardRect && rd.boardRect.width > 0
+        ? rd.boardRect
+        : dom.board.getBoundingClientRect();
+    const endSq = squareFromClientPoint(e.clientX, e.clientY, rect, 0) || rd.toSq;
+
+    if (rd.fromSq && endSq && rd.fromSq !== endSq) {
+      toggleCustomBoardArrow(rd.fromSq, endSq);
+    } else {
+      // Single right-click without dragging -> cancel queued pre-moves cleanly
+      clearPremoveQueue({ render: true, playSound: true });
+      renderBoardArrows();
+    }
+    return;
+  }
+
   if (!state.drag.active) return;
   if (
     state.drag.pointerId !== null &&
@@ -5126,15 +5286,15 @@ function renderAnalysisPanel() {
       : `${oppName} vs. ${nick}`;
 
   if (!state.analysisResult) {
-    // Still running deep hybrid Cloud + MultiPV Stockfish analysis
+    // Still running local Stockfish WASM MultiPV-2 analysis
     dom.analysisProgressCard.classList.toggle('hidden', !state.analysisRunning);
     const op = detectOpening(state.moveRecords.map((m) => m.san));
     dom.reviewOpeningName.textContent = op
       ? `${matchHeaderPrefix} • ${op}`
-      : `${matchHeaderPrefix} • Hybrid Deep Analysis...`;
-    dom.coachTitle.textContent = 'Running Hybrid Cloud + MultiPV Review...';
+      : `${matchHeaderPrefix} • Stockfish WASM Analysis...`;
+    dom.coachTitle.textContent = 'Running Stockfish WASM Review...';
     dom.coachDetail.textContent =
-      'Coach Levy is querying Lichess Cloud Eval & Deep MultiPV Stockfish (d15)...';
+      'Coach Levy is analyzing every ply locally with Stockfish MultiPV 2...';
     dom.coachEvalTag.textContent = '...';
     dom.coachSubhint.textContent = '';
     dom.coachSubhint.classList.add('hidden');
@@ -5155,9 +5315,9 @@ function renderAnalysisPanel() {
 
   const stats = res.engineStats;
   const engineTag =
-    stats && stats.cloudPositions > 0
-      ? `Cloud (${stats.cloudPositions}) + Stockfish d15`
-      : 'Stockfish MultiPV d15';
+    stats && stats.avgDepth > 0
+      ? `Stockfish WASM • avg d${stats.avgDepth}`
+      : 'Stockfish WASM MultiPV 2';
   dom.reviewOpeningName.textContent = res.openingName
     ? `${matchHeaderPrefix} • ${res.openingName} • ${engineTag}`
     : `${matchHeaderPrefix} • ${engineTag}`;
@@ -5295,36 +5455,46 @@ function renderCoachInsight(res) {
   dom.coachEvalTag.textContent = mv.evalAfter.evalLabel;
   dom.coachDetail.textContent = mv.coachLine || `${movePrefix} (${cls.label})`;
 
-  // Helpful engine sub-context (MultiPV best/2nd-best move, eval swing & Cloud/Stockfish depth)
+  // Helpful engine sub-context (MultiPV best/2nd-best move, full SAN PV line, eval swing & depth)
   const srcTag =
-    mv.evalBefore?.source === 'cloud'
-      ? `Cloud d${mv.evalBefore.depth}`
-      : mv.evalBefore?.source === 'stockfish'
-        ? `Stockfish d${mv.evalBefore.depth}`
-        : '';
+    mv.evalBefore?.depth > 0 ? `Stockfish d${mv.evalBefore.depth}` : 'Stockfish WASM';
+  const bestLineHint = mv.bestPvLineText ? `Best line: ${mv.bestPvLineText}` : '';
+  const refutationHint =
+    (cls.key === 'mistake' || cls.key === 'blunder') && mv.afterPvLineText
+      ? `Refutation: ${mv.afterPvLineText}`
+      : '';
 
   let subhint = '';
   if (cls.key === 'inaccuracy' || cls.key === 'mistake' || cls.key === 'blunder') {
-    const bestHint = mv.bestMoveSan ? `Best move: ${mv.bestMoveSan}` : '';
-    subhint = `${bestHint}${bestHint ? ' • ' : ''}Eval: ${mv.evalBefore.evalLabel} → ${
-      mv.evalAfter.evalLabel
-    }${srcTag ? ` • ${srcTag}` : ''}`;
+    const primaryLine = bestLineHint || (mv.bestMoveSan ? `Best move: ${mv.bestMoveSan}` : '');
+    const parts = [
+      primaryLine,
+      refutationHint,
+      `Eval: ${mv.evalBefore.evalLabel} → ${mv.evalAfter.evalLabel}`,
+      srcTag
+    ].filter(Boolean);
+    subhint = parts.join(' • ');
   } else if (cls.key === 'great' && mv.secondBestMoveSan && mv.secondBestEvalLabel) {
-    subhint = `Only good move! Next best (${mv.secondBestMoveSan}) → ${mv.secondBestEvalLabel}${
-      srcTag ? ` • ${srcTag}` : ''
-    }`;
+    const parts = [
+      `Only good move! Next best (${mv.secondBestMoveSan}) → ${mv.secondBestEvalLabel}`,
+      bestLineHint,
+      srcTag
+    ].filter(Boolean);
+    subhint = parts.join(' • ');
   } else if (cls.key === 'brilliant') {
-    subhint = `True material sacrifice${srcTag ? ` • ${srcTag}` : ''}`;
+    subhint = ['True material sacrifice', bestLineHint, srcTag].filter(Boolean).join(' • ');
   } else if (cls.key === 'book') {
-    const bookSrc =
-      mv.evalAfter?.source === 'cloud' ? `Cloud d${mv.evalAfter.depth}` : srcTag;
-    subhint = `Opening Theory${res.openingName ? ` • ${res.openingName}` : ''}${
-      bookSrc ? ` • ${bookSrc}` : ''
-    }`;
+    subhint = [`Opening Theory${res.openingName ? ` (${res.openingName})` : ''}`, srcTag]
+      .filter(Boolean)
+      .join(' • ');
   } else if (cls.key === 'good' && mv.bestMoveSan && mv.bestMoveSan !== mv.san) {
-    subhint = `Best engine option: ${mv.bestMoveSan}${srcTag ? ` • ${srcTag}` : ''}`;
-  } else if (cls.key === 'best' && srcTag) {
-    subhint = `Engine #1 choice • ${srcTag}`;
+    subhint = [bestLineHint || `Best engine option: ${mv.bestMoveSan}`, srcTag]
+      .filter(Boolean)
+      .join(' • ');
+  } else if (cls.key === 'best') {
+    subhint = [bestLineHint ? `PV: ${mv.bestPvLineText}` : 'Engine #1 choice', srcTag]
+      .filter(Boolean)
+      .join(' • ');
   }
 
   dom.coachSubhint.textContent = subhint;
@@ -5942,6 +6112,9 @@ function bindUiControls() {
       }
       if (!dom.themePopover.classList.contains('hidden')) {
         closeThemePopover();
+      } else if (state.customArrows && state.customArrows.length > 0) {
+        state.customArrows = [];
+        renderBoardArrows();
       } else if (state.premoveQueue.length > 0 || state.premoveSelectedSq) {
         clearPremoveQueue({ render: true, playSound: true });
       } else if (state.selectedSquare) {

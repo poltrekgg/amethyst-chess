@@ -1,10 +1,10 @@
 /**
  * engine.js
- * Hybrid Grandmaster-Level Chess Engine & Post-Game Analysis Pipeline:
- * 1) Primary Cloud Engine: Lichess Cloud Eval API (`https://lichess.org/api/cloud-eval?multiPv=2`)
- * 2) Deep Local Fallback: Stockfish Web Worker (`MultiPV 2`, `depth 15`, `movetime 450ms`)
+ * Pure Local Stockfish WASM Chess Engine & Post-Game Analysis Pipeline:
+ * 1) 100% local Stockfish Web Worker configured with Threads=1, Hash=32, MultiPV=2
+ * 2) Deep per-ply analysis (`go movetime 450`) with strict White-perspective score normalization
  * 3) 10 calibrated bot play levels, MultiPV-2 "Only Move" Great (!) & SEE Brilliant (!!) grading,
- *    and strict Lichess Win-Probability / Accuracy calculations.
+ *    full PV line storage, and strict Win-Probability / Accuracy calculations.
  */
 
 const STOCKFISH_CDNS = [
@@ -13,10 +13,8 @@ const STOCKFISH_CDNS = [
   './stockfish.js'
 ];
 
-export const LICHESS_CLOUD_EVAL_URL = 'https://lichess.org/api/cloud-eval';
-const CLOUD_MIN_SPACING_MS = 85;
-const CLOUD_REQUEST_TIMEOUT_MS = 2800;
-export const LOCAL_ANALYSIS_DEPTH = 15;
+export const ENGINE_THREADS = 1;
+export const ENGINE_HASH_MB = 32;
 export const LOCAL_ANALYSIS_MOVETIME_MS = 450;
 export const LOCAL_ANALYSIS_MULTIPV = 2;
 
@@ -189,8 +187,8 @@ export function mateToSyntheticWhiteCp(whiteMate) {
 }
 
 /**
- * Normalizes UCI moves (including Chess960-style king-captures-rook castling notation
- * such as e1h1 -> e1g1 or e8a8 -> e8c8 returned by Lichess cloud-eval) into standard chess.js UCI.
+ * Normalizes UCI moves (including king-captures-rook castling notation
+ * such as e1h1 -> e1g1 or e8a8 -> e8c8) into standard chess.js UCI.
  */
 export function normalizeStandardUciMove(fen, uci) {
   if (!uci || typeof uci !== 'string') return null;
@@ -231,100 +229,7 @@ export function normalizeStandardUciMove(fen, uci) {
 }
 
 /**
- * Parses a Lichess `/api/cloud-eval` JSON payload into normalized White-perspective MultiPV data.
- * IMPORTANT: Lichess cloud-eval ALWAYS reports `cp` and `mate` from WHITE's perspective
- * (+ = White better, - = Black better), regardless of whose turn it is in `fen`.
- */
-export function parseLichessCloudEvalPayload(fen, data) {
-  if (!data || !Array.isArray(data.pvs) || data.pvs.length === 0) {
-    return null;
-  }
-
-  const turn = (fen && fen.split(' ')[1]) === 'b' ? 'b' : 'w';
-  const depth = Math.max(1, Number(data.depth) || 40);
-  const knodes = Math.max(0, Number(data.knodes) || 0);
-  const parsedPvs = [];
-
-  for (let i = 0; i < data.pvs.length; i++) {
-    const rawPv = data.pvs[i];
-    if (!rawPv || typeof rawPv !== 'object') continue;
-
-    const rawMoves =
-      typeof rawPv.moves === 'string' && rawPv.moves.trim().length > 0
-        ? rawPv.moves.trim().split(/\s+/)
-        : [];
-    if (rawMoves.length === 0) continue;
-
-    const firstMove = normalizeStandardUciMove(fen, rawMoves[0]);
-    if (!firstMove) continue;
-    const normalizedPv = [firstMove, ...rawMoves.slice(1)];
-
-    let whiteCp = 0;
-    let whiteMate = null;
-    if (typeof rawPv.mate === 'number' && Number.isFinite(rawPv.mate) && rawPv.mate !== 0) {
-      whiteMate = Math.trunc(rawPv.mate);
-      whiteCp = mateToSyntheticWhiteCp(whiteMate);
-    } else if (typeof rawPv.cp === 'number' && Number.isFinite(rawPv.cp)) {
-      whiteCp = Math.round(rawPv.cp);
-      whiteMate = null;
-    } else {
-      continue;
-    }
-
-    const whiteWinPct = cpToWinPercent(whiteCp, whiteMate);
-    const moverWinPct = turn === 'w' ? whiteWinPct : 100 - whiteWinPct;
-    const moverCp = turn === 'w' ? whiteCp : -whiteCp;
-
-    parsedPvs.push({
-      multipv: i + 1,
-      bestMove: firstMove,
-      pv: normalizedPv,
-      whiteCp,
-      whiteMate,
-      whiteWinPct,
-      moverWinPct,
-      moverCp,
-      depth
-    });
-  }
-
-  if (parsedPvs.length === 0) {
-    return null;
-  }
-
-  // Ensure PVs are strictly ordered best-first for the side to move
-  parsedPvs.sort((a, b) => {
-    if (Math.abs(b.moverWinPct - a.moverWinPct) > 1e-6) {
-      return b.moverWinPct - a.moverWinPct;
-    }
-    return b.moverCp - a.moverCp;
-  });
-  parsedPvs.forEach((entry, idx) => {
-    entry.multipv = idx + 1;
-  });
-
-  const pv1 = parsedPvs[0];
-  const pv2 = parsedPvs.length > 1 ? parsedPvs[1] : null;
-
-  return {
-    source: 'cloud',
-    depth,
-    knodes,
-    bestMove: pv1.bestMove,
-    ponder: pv1.pv[1] || null,
-    whiteCp: pv1.whiteCp,
-    whiteMate: pv1.whiteMate,
-    pv: pv1.pv,
-    secondBestMove: pv2 ? pv2.bestMove : null,
-    secondWhiteCp: pv2 ? pv2.whiteCp : null,
-    secondWhiteMate: pv2 ? pv2.whiteMate : null,
-    hasSecondPv: Boolean(pv2),
-    pvs: parsedPvs
-  };
-}
-
-/**
- * Converts centipawns / mate into Lichess Win% [0..100]:
+ * Converts centipawns / mate into Win% [0..100]:
  * Win% = 50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)
  */
 export function cpToWinPercent(cp, mate = null) {
@@ -725,24 +630,16 @@ export function computeRealisticBotDelayMs({
 }
 
 export class StockfishEngine {
-  constructor({ onStatusChange = null, cloudEvalEnabled = true } = {}) {
+  constructor({ onStatusChange = null } = {}) {
     this.worker = null;
     this.ready = false;
     this.initializing = null;
     this.onStatusChange = onStatusChange;
-    this.cloudEvalEnabled = cloudEvalEnabled;
 
     this._listeners = new Set();
     this._searching = false;
     this._taskChain = Promise.resolve();
     this._analysisAbortId = 0;
-
-    // Lichess Cloud Eval cache & polite rate-limit state
-    this._cloudCache = new Map();
-    this._lastCloudFetchTime = 0;
-    this._cloudRateLimitUntil = 0;
-    this._cloudOfflineUntil = 0;
-    this._consecutiveCloudNetErrors = 0;
   }
 
   _emitStatus(state, message) {
@@ -830,6 +727,9 @@ export class StockfishEngine {
         const line = typeof e.data === 'string' ? e.data.trim() : '';
         if (line === 'uciok') {
           gotUciOk = true;
+          worker.postMessage(`setoption name Threads value ${ENGINE_THREADS}`);
+          worker.postMessage(`setoption name Hash value ${ENGINE_HASH_MB}`);
+          worker.postMessage(`setoption name MultiPV value ${LOCAL_ANALYSIS_MULTIPV}`);
           worker.postMessage('isready');
         } else if (line === 'readyok' && gotUciOk) {
           clearTimeout(timeout);
@@ -897,110 +797,21 @@ export class StockfishEngine {
   }
 
   /**
-   * Queries Lichess's public Cloud Eval API (`multiPv=2`) for a FEN position.
-   * - Normalizes evaluations to White's perspective (Lichess cloud-eval already uses White perspective)
-   * - Caches results by 4-field FEN key to avoid duplicate network calls
-   * - Spaces network calls by ~85ms and gracefully falls back (returns null) on 404, 429, or offline errors
-   */
-  async fetchCloudEval(fen, abortId = null) {
-    if (!this.cloudEvalEnabled || typeof fetch !== 'function' || !fen) {
-      return null;
-    }
-
-    const cacheKey = fen.trim().split(/\s+/).slice(0, 4).join(' ');
-    if (this._cloudCache.has(cacheKey)) {
-      const cached = this._cloudCache.get(cacheKey);
-      if (cached && cached.notFound) return null;
-      return cached ? parseLichessCloudEvalPayload(fen, cached.rawPayload) : null;
-    }
-
-    const now = Date.now();
-    if (now < this._cloudRateLimitUntil || now < this._cloudOfflineUntil) {
-      return null;
-    }
-
-    // Polite ~85ms spacing between Lichess API requests
-    const elapsedSinceLast = Date.now() - this._lastCloudFetchTime;
-    if (this._lastCloudFetchTime > 0 && elapsedSinceLast < CLOUD_MIN_SPACING_MS) {
-      const waitMs = CLOUD_MIN_SPACING_MS - elapsedSinceLast;
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-      if (abortId !== null && this._analysisAbortId !== abortId) {
-        return null;
-      }
-    }
-
-    this._lastCloudFetchTime = Date.now();
-    const url = `${LICHESS_CLOUD_EVAL_URL}?fen=${encodeURIComponent(fen)}&multiPv=2`;
-
-    const hasAbortController = typeof AbortController === 'function';
-    const controller = hasAbortController ? new AbortController() : null;
-    const timeoutId = controller
-      ? setTimeout(() => {
-          try {
-            controller.abort();
-          } catch {
-            // Ignore abort errors
-          }
-        }, CLOUD_REQUEST_TIMEOUT_MS)
-      : null;
-
-    try {
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller ? controller.signal : undefined
-      });
-      if (timeoutId !== null) clearTimeout(timeoutId);
-
-      if (resp.status === 200) {
-        this._consecutiveCloudNetErrors = 0;
-        const json = await resp.json();
-        const parsed = parseLichessCloudEvalPayload(fen, json);
-        if (parsed) {
-          this._cloudCache.set(cacheKey, { notFound: false, rawPayload: json });
-          return parsed;
-        }
-        this._cloudCache.set(cacheKey, { notFound: true });
-        return null;
-      }
-
-      if (resp.status === 404) {
-        this._consecutiveCloudNetErrors = 0;
-        this._cloudCache.set(cacheKey, { notFound: true });
-        return null;
-      }
-
-      if (resp.status === 429) {
-        // Respect Lichess rate limit immediately and fall back to local Stockfish WASM
-        this._cloudRateLimitUntil = Date.now() + 60000;
-        return null;
-      }
-
-      return null;
-    } catch {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      this._consecutiveCloudNetErrors++;
-      if (this._consecutiveCloudNetErrors >= 2) {
-        // Avoid repeated per-move network timeouts when offline
-        this._cloudOfflineUntil = Date.now() + 15000;
-      }
-      return null;
-    }
-  }
-
-  /**
-   * Runs a UCI evaluation on a non-terminal FEN position (supporting MultiPV 1..4).
+   * Runs a pure local UCI evaluation on a non-terminal FEN position (supporting MultiPV 1..4).
+   * CRITICAL SIGN NORMALIZATION: Stockfish reports `score cp X` and `score mate N` from the
+   * side-to-move's perspective, so we ALWAYS convert to White's perspective (`turn === 'b' ? -score : score`).
+   *
    * Returns {
    *   source: 'stockfish', bestMove, ponder, whiteCp, whiteMate, pv, depth,
    *   secondBestMove, secondWhiteCp, secondWhiteMate, hasSecondPv, pvs
    * }.
    */
-  async evaluatePosition(fen, { skill = 20, depth = 12, movetime = null, multiPv = 1 } = {}) {
+  async evaluatePosition(fen, { skill = 20, depth = null, movetime = null, multiPv = 1 } = {}) {
     await this.init();
 
     return this._enqueue(async () => {
-      const turn = fen.split(' ')[1] || 'w';
-      const perspectiveSign = turn === 'w' ? 1 : -1;
+      const turn = (fen.split(' ')[1] || 'w') === 'b' ? 'b' : 'w';
+      const perspectiveSign = turn === 'b' ? -1 : 1;
       const targetMultiPv = Math.max(1, Math.min(4, Number(multiPv) || 1));
 
       this._send(`setoption name Skill Level value ${skill}`);
@@ -1040,10 +851,16 @@ export class StockfishEngine {
               const prevDepth = prev ? prev.depth : 0;
               const d = depthMatch ? parseInt(depthMatch[1], 10) : prevDepth;
 
-              if (!prev || !isBound || d >= prevDepth) {
+              const shouldUpdate =
+                !prev ||
+                d > prevDepth ||
+                (d === prevDepth && (!isBound || prev.isBound));
+
+              if (shouldUpdate) {
                 const scoreType = scoreMatch[1];
                 const rawVal = parseInt(scoreMatch[2], 10);
 
+                // Convert Stockfish side-to-move score to White's perspective
                 let entryWhiteCp = 0;
                 let entryWhiteMate = null;
                 if (scoreType === 'cp') {
@@ -1066,6 +883,7 @@ export class StockfishEngine {
                 pvMap.set(mpv, {
                   multipv: mpv,
                   depth: Math.max(prevDepth, d),
+                  isBound,
                   whiteCp: entryWhiteCp,
                   whiteMate: entryWhiteMate,
                   pv: entryPv
@@ -1102,9 +920,19 @@ export class StockfishEngine {
               }
             }
 
+            // Ensure PVs are ordered best-first for the side to move
+            pvs.sort((a, b) => {
+              const aMoverCp = a.whiteCp * perspectiveSign;
+              const bMoverCp = b.whiteCp * perspectiveSign;
+              return bMoverCp - aMoverCp;
+            });
+            pvs.forEach((entry, idx) => {
+              entry.multipv = idx + 1;
+            });
+
             const pv1 = pvs[0] || null;
             const pv2 = pvs.length > 1 ? pvs[1] : null;
-            const bestMove = rawBest || (pv1 ? pv1.bestMove : null) || null;
+            const bestMove = (pv1 && pv1.bestMove) || rawBest || null;
             const whiteCp = pv1 ? pv1.whiteCp : 0;
             const whiteMate = pv1 ? pv1.whiteMate : null;
             const latestDepth = pv1 ? pv1.depth : 0;
@@ -1245,10 +1073,12 @@ export class StockfishEngine {
   }
 
   /**
-   * Performs a complete Hybrid Grandmaster-Level post-game analysis across all positions:
-   * 1) Queries Lichess Cloud Eval (`multiPv=2`, often depth 40–65+) first
-   * 2) Falls back seamlessly to Deep Local Stockfish WASM (`MultiPV 2`, `depth 15`, `450ms`)
-   * 3) Classifies moves using MultiPV-2 gap, SEE true sacrifices, and Lichess Win-Probability drop.
+   * Performs a complete 100% Local Stockfish WASM post-game analysis across all positions:
+   * 1) Runs local Stockfish Web Worker (`MultiPV 2`, `go movetime 450`) on every non-terminal ply
+   * 2) Normalizes all scores strictly to White's perspective (`turn === 'b' ? -score : score`)
+   * 3) Stores full SAN PV lines for tactical refutations & follow-up board arrows
+   * 4) Grades moves strictly by Win% drop (<=2% Best, <=5% Good, 5–10% Inaccuracy, 10–20% Mistake, >20% or mate Blunder)
+   *    plus MultiPV-2 Great (!) (>150 cp gap) and SEE True-Sacrifice Brilliant (!!).
    *
    * @param {Object} params
    * @param {Array<Object>} params.positions Array of { ply, fen, isCheckmate, isDraw, turn, legalCaptures }
@@ -1256,31 +1086,30 @@ export class StockfishEngine {
    * @param {Array<Object>} params.moves Array of N move records (ply 1..N):
    *   { ply, color, san, uci, from, to, piece, captured, promotion, flags, fenBefore, fenAfter }
    * @param {Function} params.uciToSanHelper Function (fen, uci) => SAN string
+   * @param {Function} [params.pvToSanHelper] Function (fen, pvUciArray, maxMoves) => { sanMoves, formattedLine }
    * @param {Function} [params.sacrificeEvaluator] Optional Chess.js SEE sacrifice analyzer
-   * @param {Function} [params.onProgress] Callback ({ current, total, percent, source, depth, cloudCount, stockfishCount, partialPositionEvals })
-   * @param {boolean} [params.useCloudEval] Whether to query Lichess Cloud Eval first (default true)
+   * @param {Function} [params.onProgress] Callback ({ current, total, percent, source, depth, stockfishCount, partialPositionEvals })
    */
   async analyzeFullGame({
     positions,
     moves,
     uciToSanHelper,
+    pvToSanHelper = null,
     sacrificeEvaluator = null,
-    onProgress = null,
-    useCloudEval = true
+    onProgress = null
   }) {
     await this.init();
 
     // Cancel any ongoing play/analysis search first
     this.abortActiveTasks();
     const myAbortId = this._analysisAbortId;
-    this._consecutiveCloudNetErrors = 0;
 
     await this.startNewGame();
 
     const totalPositions = positions.length;
     const posEvals = new Array(totalPositions);
-    let cloudCount = 0;
     let stockfishCount = 0;
+    let totalDepthSum = 0;
 
     for (let i = 0; i < totalPositions; i++) {
       if (this._analysisAbortId !== myAbortId) {
@@ -1298,6 +1127,9 @@ export class StockfishEngine {
           source: 'terminal',
           depth: 0,
           bestMove: null,
+          pv: [],
+          pvSan: [],
+          pvLineText: '',
           secondBestMove: null,
           secondWhiteCp: null,
           secondWhiteMate: null,
@@ -1319,6 +1151,9 @@ export class StockfishEngine {
           source: 'terminal',
           depth: 0,
           bestMove: null,
+          pv: [],
+          pvSan: [],
+          pvLineText: '',
           secondBestMove: null,
           secondWhiteCp: null,
           secondWhiteMate: null,
@@ -1333,34 +1168,22 @@ export class StockfishEngine {
           barPercent: 50
         };
       } else {
-        // 1) Primary Cloud Engine: Lichess Cloud Eval (multiPv=2)
-        let res = useCloudEval ? await this.fetchCloudEval(pos.fen, myAbortId) : null;
+        // 100% Pure Local Stockfish WASM Evaluation (MultiPV 2, go movetime 450)
+        const res = await this.evaluatePosition(pos.fen, {
+          skill: 20,
+          depth: null,
+          movetime: LOCAL_ANALYSIS_MOVETIME_MS,
+          multiPv: LOCAL_ANALYSIS_MULTIPV
+        });
 
         if (this._analysisAbortId !== myAbortId) {
           return { aborted: true };
         }
 
-        // 2) Deep Local Stockfish WASM Fallback (MultiPV 2, depth 15, movetime 450ms)
-        if (!res) {
-          res = await this.evaluatePosition(pos.fen, {
-            skill: 20,
-            depth: LOCAL_ANALYSIS_DEPTH,
-            movetime: LOCAL_ANALYSIS_MOVETIME_MS,
-            multiPv: LOCAL_ANALYSIS_MULTIPV
-          });
-        }
-
-        if (this._analysisAbortId !== myAbortId) {
-          return { aborted: true };
-        }
-
-        evalSource = res.source === 'cloud' ? 'cloud' : 'stockfish';
-        evalDepth = Number(res.depth) || LOCAL_ANALYSIS_DEPTH;
-        if (evalSource === 'cloud') {
-          cloudCount++;
-        } else {
-          stockfishCount++;
-        }
+        evalSource = 'stockfish';
+        evalDepth = Number(res.depth) || 0;
+        stockfishCount++;
+        totalDepthSum += evalDepth;
 
         const winPct = cpToWinPercent(res.whiteCp, res.whiteMate);
         const hasSecondPv = Boolean(
@@ -1372,11 +1195,30 @@ export class StockfishEngine {
           ? cpToWinPercent(res.secondWhiteCp, res.secondWhiteMate)
           : null;
 
+        const pvUci = Array.isArray(res.pv) ? res.pv : [];
+        let pvSan = [];
+        let pvLineText = '';
+        if (pvUci.length > 0 && typeof pvToSanHelper === 'function') {
+          const converted = pvToSanHelper(pos.fen, pvUci, 6);
+          if (converted) {
+            pvSan = Array.isArray(converted.sanMoves) ? converted.sanMoves : [];
+            pvLineText = converted.formattedLine || '';
+          }
+        } else if (pvUci.length > 0 && typeof uciToSanHelper === 'function') {
+          const firstSan = uciToSanHelper(pos.fen, pvUci[0]);
+          if (firstSan) {
+            pvSan = [firstSan];
+            pvLineText = firstSan;
+          }
+        }
+
         posEvals[i] = {
-          source: evalSource,
+          source: 'stockfish',
           depth: evalDepth,
           bestMove: normalizeStandardUciMove(pos.fen, res.bestMove) || res.bestMove || null,
-          pv: res.pv || [],
+          pv: pvUci,
+          pvSan,
+          pvLineText,
           whiteCp: res.whiteCp,
           whiteMate: res.whiteMate ?? null,
           whiteWinPct: winPct,
@@ -1400,7 +1242,6 @@ export class StockfishEngine {
           percent: Math.round(((i + 1) / totalPositions) * 100),
           source: evalSource,
           depth: evalDepth,
-          cloudCount,
           stockfishCount,
           partialPositionEvals: posEvals.slice(0, i + 1)
         });
@@ -1477,13 +1318,16 @@ export class StockfishEngine {
         before.whiteMate !== undefined &&
         ((isWhite && before.whiteMate < 0) || (!isWhite && before.whiteMate > 0));
 
-      // Compute capped Centipawn Loss (effectiveCpl) for Lichess accuracy & tilted-position blunder checks
+      const missedForcedMate = Boolean(moverHadMate && !moverDeliveredOrKeepsMate);
+      const allowedNewMate = Boolean(!opponentAlreadyHadMate && moverAllowedMate);
+
+      // Compute capped Centipawn Loss (effectiveCpl) for strict accuracy weighting
       let effectiveCpl = 0;
       if (!playedBest) {
-        if (!opponentAlreadyHadMate && moverAllowedMate) {
+        if (allowedNewMate) {
           effectiveCpl = Math.max(360, Math.min(700, Math.max(-350, moverCpBefore) + 700));
-        } else if (moverHadMate && !moverDeliveredOrKeepsMate) {
-          effectiveCpl = moverWinPctAfter < 65 ? 400 : moverWinPctAfter < 85 ? 200 : 85;
+        } else if (missedForcedMate) {
+          effectiveCpl = moverWinPctAfter < 65 ? 400 : moverWinPctAfter < 85 ? 220 : 120;
         } else if (opponentAlreadyHadMate && moverAllowedMate) {
           effectiveCpl = 15;
         } else if (Math.abs(moverCpBefore) >= 600) {
@@ -1495,21 +1339,16 @@ export class StockfishEngine {
 
       const deliveredCheckmate = Boolean(posAfterMeta.isCheckmate || move.san.includes('#'));
 
-      // Book Move (📖): First ~6–10 plies if found in Lichess cloud eval (or curated Opening Book) with evalDrop <= 0.25
+      // Book Move (📖): First ~10 plies inside curated local Opening Book with <=2% Win% drop
       const isEarlyOpeningPly = idx < 10;
       const inLocalBook = isPrefixInBook(allSans.slice(0, idx + 1));
-      const inCloudBook = Boolean(
-        isEarlyOpeningPly &&
-          after.source === 'cloud' &&
-          moverCpAfter >= -60 &&
-          !moverAllowedMate
-      );
       const isBookMove = Boolean(
         isEarlyOpeningPly &&
-          (inCloudBook || inLocalBook) &&
-          cpLoss <= 25 &&
-          winPercentLoss <= 3.5 &&
-          !deliveredCheckmate
+          inLocalBook &&
+          winPercentLoss <= 2 &&
+          !deliveredCheckmate &&
+          !allowedNewMate &&
+          !missedForcedMate
       );
 
       // Strict True-Sacrifice Detection for Brilliant (!!) & Rook Sacrifice:
@@ -1552,26 +1391,19 @@ export class StockfishEngine {
         }
       }
 
-      // Brilliant (!!) gates: true sacrifice + best/near-best (winPercentLoss <= 3%) + non-losing position
+      // Brilliant (!!) gates: true sacrifice + best/near-best (playedBest or winPercentLoss <= 2%) + winning/equal eval
       const soundSacrificeAccuracy =
-        playedBest ||
-        (winPercentLoss <= 3 && cpLoss <= 35 && !(moverHadMate && !moverDeliveredOrKeepsMate));
+        playedBest || (winPercentLoss <= 2 && !missedForcedMate && !allowedNewMate);
       const soundSacrificePosition =
         moverCpAfter >= -50 && moverWinPctAfter >= 42 && !moverAllowedMate;
 
-      // Great Move (!) gates: MultiPV-2 confirms playedMove was the ONLY good move
-      // (bestEval - secondBestEval >= 1.5 pawns in CP / Win% gap, and second-best wasn't already +6.0 crushing)
-      const foundBestOrNearBest =
-        (playedBest || (winPercentLoss <= 3 && cpLoss <= 35)) &&
-        !moverAllowedMate &&
-        !(moverHadMate && !moverDeliveredOrKeepsMate);
-
+      // Great Move (!) gates: played top move (or <= 2% Win% loss) when 2nd best loses > 150 cp
       const isOnlyGoodMoveMultiPv = Boolean(
         before.hasSecondPv &&
           secondMoverWinPct !== null &&
-          secondMoverWinPct < 88 &&
+          secondMoverWinPct < 90 &&
           moverWinPctAfter >= 28 &&
-          (multiPvWinGap >= 12 || (multiPvCpGap >= 150 && multiPvWinGap >= 8))
+          multiPvCpGap > 150
       );
 
       const isMateBreakthroughFallback = Boolean(
@@ -1601,7 +1433,9 @@ export class StockfishEngine {
           summaryBucket: 'good'
         };
       } else if (
-        foundBestOrNearBest &&
+        (playedBest || winPercentLoss <= 2) &&
+        !missedForcedMate &&
+        !allowedNewMate &&
         (isOnlyGoodMoveMultiPv || isMateBreakthroughFallback)
       ) {
         classification = {
@@ -1613,10 +1447,7 @@ export class StockfishEngine {
         };
       } else if (
         playedBest ||
-        (winPercentLoss <= 2 &&
-          cpLoss <= 30 &&
-          !(moverHadMate && !moverDeliveredOrKeepsMate) &&
-          !moverAllowedMate)
+        (winPercentLoss <= 2 && !missedForcedMate && !allowedNewMate)
       ) {
         classification = {
           key: 'best',
@@ -1626,10 +1457,10 @@ export class StockfishEngine {
           summaryBucket: 'best'
         };
       } else if (
-        winPercentLoss > 30 ||
+        winPercentLoss > 20 ||
         effectiveCpl >= 350 ||
-        (!opponentAlreadyHadMate && moverAllowedMate) ||
-        (moverHadMate && !moverDeliveredOrKeepsMate && moverWinPctAfter < 60)
+        allowedNewMate ||
+        missedForcedMate
       ) {
         classification = {
           key: 'blunder',
@@ -1638,11 +1469,7 @@ export class StockfishEngine {
           badgeText: '??',
           summaryBucket: 'blunder'
         };
-      } else if (
-        winPercentLoss > 20 ||
-        effectiveCpl >= 220 ||
-        (moverHadMate && !moverDeliveredOrKeepsMate && moverWinPctAfter < 82)
-      ) {
+      } else if (winPercentLoss > 10) {
         classification = {
           key: 'mistake',
           label: 'Mistake',
@@ -1650,11 +1477,7 @@ export class StockfishEngine {
           badgeText: '?',
           summaryBucket: 'mistake'
         };
-      } else if (
-        winPercentLoss > 10 ||
-        effectiveCpl >= 120 ||
-        (moverHadMate && !moverDeliveredOrKeepsMate)
-      ) {
+      } else if (winPercentLoss > 5) {
         classification = {
           key: 'inaccuracy',
           label: 'Inaccuracy',
@@ -1687,6 +1510,15 @@ export class StockfishEngine {
         bestMoveUci && typeof uciToSanHelper === 'function'
           ? uciToSanHelper(move.fenBefore, bestMoveUci)
           : bestMoveUci;
+
+      const bestPvUci = Array.isArray(before.pv) ? before.pv : bestMoveUci ? [bestMoveUci] : [];
+      const bestPvSan = Array.isArray(before.pvSan) ? before.pvSan : bestMoveSan ? [bestMoveSan] : [];
+      const bestPvLineText = before.pvLineText || bestPvSan.join(' ');
+      const bestFollowUpUci = bestPvUci.length > 1 ? bestPvUci[1] : null;
+
+      const afterPvUci = Array.isArray(after.pv) ? after.pv : [];
+      const afterPvSan = Array.isArray(after.pvSan) ? after.pvSan : [];
+      const afterPvLineText = after.pvLineText || afterPvSan.join(' ');
 
       const secondBestMoveUci = before.secondBestMove || null;
       const secondBestMoveSan =
@@ -1751,11 +1583,20 @@ export class StockfishEngine {
         evalAfter: after,
         bestMoveUci,
         bestMoveSan,
+        bestFollowUpUci,
+        bestPvUci,
+        bestPvSan,
+        bestPvLineText,
+        afterPvUci,
+        afterPvSan,
+        afterPvLineText,
         secondBestMoveUci,
         secondBestMoveSan,
         secondBestEvalLabel
       });
     }
+
+    const avgDepth = stockfishCount > 0 ? Math.round(totalDepthSum / stockfishCount) : 0;
 
     return {
       aborted: false,
@@ -1768,8 +1609,8 @@ export class StockfishEngine {
       },
       summary,
       engineStats: {
-        cloudPositions: cloudCount,
         stockfishPositions: stockfishCount,
+        avgDepth,
         totalPositions
       }
     };
