@@ -16,9 +16,17 @@ import {
   formatEvalLabel,
   evalToWhiteBarPercent,
   detectOpening,
-  computeRealisticBotDelayMs
+  computeRealisticBotDelayMs,
+  normalizeStandardUciMove
 } from './engine.js';
 import { P2PMultiplayerManager, normalizeRoomCode } from './multiplayer.js';
+import {
+  RankedMultiplayerManager,
+  getRankedTimeControl,
+  getProfileEloForCategory,
+  computeEloBounds,
+  formatEloTransitionText
+} from './ranked.js';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 
@@ -423,16 +431,19 @@ export function evaluateMoveSacrifice({ move, idx, positions, bestReplyUci }) {
 
 function convertUciToSan(fen, uci) {
   if (!fen || !uci || uci.length < 4) return uci || '';
+  const normUci =
+    (typeof normalizeStandardUciMove === 'function' ? normalizeStandardUciMove(fen, uci) : uci) ||
+    uci;
   try {
     const temp = new Chess(fen);
     const move = temp.move({
-      from: uci.slice(0, 2),
-      to: uci.slice(2, 4),
-      promotion: uci.length > 4 ? uci[4] : undefined
+      from: normUci.slice(0, 2),
+      to: normUci.slice(2, 4),
+      promotion: normUci.length > 4 ? normUci[4] : undefined
     });
-    return move ? move.san : uci;
+    return move ? move.san : normUci;
   } catch {
-    return uci;
+    return normUci;
   }
 }
 
@@ -487,12 +498,41 @@ const state = {
   themeId: localStorage.getItem(STORAGE_KEY_THEME) || 'amethyst',
 
   // Setup preferences
-  setupMode: 'ai', // 'ai' | 'p2p'
+  setupMode: 'ai', // 'ai' | 'ranked' | 'p2p'
   setupSide: 'w', // 'w' | 'b' | 'random'
   setupSeconds: 600, // 0 = Unlimited
   setupIncrement: 0, // Fischer increment in seconds (e.g. 10 for 15+10)
   setupTimeLabel: 'Rapid 10+0',
   setupLevel: 4, // 1..10
+
+  // Supabase Auth, Profile & Ranked ELO Matchmaking state
+  authUser: null,
+  authProfile: null,
+  authVerified: false,
+  authUnverifiedEmail: null,
+  authModalMode: 'signin', // 'signin' | 'signup'
+  authBusy: false,
+
+  isRanked: false,
+  rankedMatchId: null,
+  rankedTimeCode: '10+0',
+  rankedCategory: 'rapid', // 'bullet' | 'blitz' | 'rapid'
+  rankedRange: '250', // '100' | '250' | '500' | 'any'
+  rankedSearching: false,
+  rankedSearchStartedAt: 0,
+  rankedLobbyErrorMsg: '',
+  rankedMissingSchema: false,
+  rankedMyElo: 1000,
+  rankedOpponentElo: 1000,
+  rankedOpponentUsername: 'Opponent',
+  rankedEloSummary: null, // null | { eloBefore, eloAfter, delta, formatted, category }
+
+  // Top-15 Ranked Leaderboard state
+  leaderboardCategory: 'rapid', // 'bullet' | 'blitz' | 'rapid'
+  leaderboardRows: [],
+  leaderboardLoading: false,
+  leaderboardError: '',
+  leaderboardLoadedOnce: false,
 
   // 1v1 Online Multiplayer ("Play with Friend") state
   p2pSetupSide: 'random', // 'w' | 'b' | 'random'
@@ -573,8 +613,21 @@ const state = {
   analysisResult: null // Output of engine.analyzeFullGame()
 };
 
+function isOnlineHumanMatch() {
+  return Boolean(state.isMultiplayer || state.isRanked);
+}
+
 function getPlayerNickname() {
+  if (state.isRanked && state.authProfile && state.authProfile.username) {
+    return state.authProfile.username.slice(0, 18);
+  }
   const clean = (state.playerNickname || '').trim();
+  if (clean.length > 0 && clean !== 'Player') {
+    return clean.slice(0, 18);
+  }
+  if (state.authVerified && state.authProfile && state.authProfile.username) {
+    return state.authProfile.username.slice(0, 18);
+  }
   return clean.length > 0 ? clean.slice(0, 18) : 'Player';
 }
 
@@ -592,12 +645,16 @@ function getPlayerAvatarInitials() {
 }
 
 function getOpponentNickname() {
+  if (state.isRanked) {
+    const cleanRanked = (state.rankedOpponentUsername || '').trim();
+    return cleanRanked.length > 0 ? cleanRanked.slice(0, 18) : 'Opponent';
+  }
   const clean = (state.opponentNickname || '').trim();
   return clean.length > 0 ? clean.slice(0, 18) : 'Friend';
 }
 
 function getOpponentDisplayName() {
-  if (state.isMultiplayer) {
+  if (state.isRanked || state.isMultiplayer) {
     return getOpponentNickname();
   }
   return `Stockfish Lv. ${state.difficultyLevel}`;
@@ -609,10 +666,17 @@ function getOpponentDisplayName() {
 
 const dom = {
   modeTabAi: document.getElementById('mode-tab-ai'),
+  modeTabRanked: document.getElementById('mode-tab-ranked'),
+  rankedLiveDot: document.getElementById('ranked-live-dot'),
   modeTabP2p: document.getElementById('mode-tab-p2p'),
   p2pLiveDot: document.getElementById('p2p-live-dot'),
   enginePill: document.getElementById('engine-status-pill'),
   engineText: document.getElementById('engine-status-text'),
+  btnOpenAuth: document.getElementById('btn-open-auth'),
+  btnOpenProfile: document.getElementById('btn-open-profile'),
+  topbarProfileAvatar: document.getElementById('topbar-profile-avatar'),
+  topbarProfileName: document.getElementById('topbar-profile-name'),
+  topbarProfileElo: document.getElementById('topbar-profile-elo'),
   themeMenuWrap: document.getElementById('theme-menu-wrap'),
   btnTheme: document.getElementById('btn-board-theme'),
   topbarThemeLabel: document.getElementById('topbar-theme-label'),
@@ -669,6 +733,7 @@ const dom = {
   gameoverBadge: document.getElementById('gameover-badge'),
   gameoverTitle: document.getElementById('gameover-title'),
   gameoverSubtitle: document.getElementById('gameover-subtitle'),
+  gameoverEloPill: document.getElementById('gameover-elo-pill'),
   btnGameoverAnalyze: document.getElementById('btn-gameover-analyze'),
   btnGameoverRematch: document.getElementById('btn-gameover-rematch'),
   btnGameoverNew: document.getElementById('btn-gameover-new'),
@@ -681,7 +746,8 @@ const dom = {
   panelPlay: document.getElementById('panel-play'),
   panelAnalysis: document.getElementById('panel-analysis'),
 
-  // Setup controls (AI + 1v1 Multiplayer)
+  // Setup controls (AI + Ranked ELO + 1v1 Friend)
+  guestNicknameGroup: document.getElementById('guest-nickname-group'),
   nicknameInput: document.getElementById('nickname-input'),
   setupAiControls: document.getElementById('setup-ai-controls'),
   setupAiFooter: document.getElementById('setup-ai-footer'),
@@ -692,6 +758,33 @@ const dom = {
   levelDetailTitle: document.getElementById('level-detail-title'),
   levelDetailElo: document.getElementById('level-detail-elo'),
   levelDetailDesc: document.getElementById('level-detail-desc'),
+
+  // Ranked ELO Matchmaking & Top-15 Leaderboard controls
+  setupRankedControls: document.getElementById('setup-ranked-controls'),
+  rankedLobbyError: document.getElementById('ranked-lobby-error'),
+  rankedSchemaHint: document.getElementById('ranked-schema-hint'),
+  btnCopySqlSchema: document.getElementById('btn-copy-sql-schema'),
+  rankedAuthGateCard: document.getElementById('ranked-auth-gate-card'),
+  btnRankedOpenAuth: document.getElementById('btn-ranked-open-auth'),
+  rankedVerifiedLobby: document.getElementById('ranked-verified-lobby'),
+  rankedSummaryCatLabel: document.getElementById('ranked-summary-cat-label'),
+  rankedCurrentElo: document.getElementById('ranked-current-elo'),
+  rankedSummaryUsername: document.getElementById('ranked-summary-username'),
+  rankedSummaryWld: document.getElementById('ranked-summary-wld'),
+  rankedSearchingCard: document.getElementById('ranked-searching-card'),
+  rankedSearchStatusText: document.getElementById('ranked-search-status-text'),
+  rankedSearchTimer: document.getElementById('ranked-search-timer'),
+  rankedSearchMeta: document.getElementById('ranked-search-meta'),
+  btnCancelRankedQueue: document.getElementById('btn-cancel-ranked-queue'),
+  rankedConfigurationCard: document.getElementById('ranked-configuration-card'),
+  rankedTimeSelector: document.getElementById('ranked-time-selector'),
+  rankedRangeSelector: document.getElementById('ranked-range-selector'),
+  btnFindRankedMatch: document.getElementById('btn-find-ranked-match'),
+  leaderboardCatBadge: document.getElementById('leaderboard-cat-badge'),
+  btnRefreshLeaderboard: document.getElementById('btn-refresh-leaderboard'),
+  leaderboardCatTabs: document.getElementById('leaderboard-cat-tabs'),
+  leaderboardStatus: document.getElementById('leaderboard-status'),
+  leaderboardList: document.getElementById('leaderboard-list'),
   setupP2pControls: document.getElementById('setup-p2p-controls'),
   p2pLobbyError: document.getElementById('p2p-lobby-error'),
   p2pActiveRoomCard: document.getElementById('p2p-active-room-card'),
@@ -767,7 +860,41 @@ const dom = {
   btnRevPrev: document.getElementById('btn-rev-prev'),
   btnRevNext: document.getElementById('btn-rev-next'),
   btnRevLast: document.getElementById('btn-rev-last'),
-  btnNextKey: document.getElementById('btn-next-key')
+  btnNextKey: document.getElementById('btn-next-key'),
+
+  // Supabase Auth Modal & Profile Modal
+  authModal: document.getElementById('auth-modal'),
+  btnCloseAuthModal: document.getElementById('btn-close-auth-modal'),
+  authFormView: document.getElementById('auth-form-view'),
+  authTabSignin: document.getElementById('auth-tab-signin'),
+  authTabSignup: document.getElementById('auth-tab-signup'),
+  authFeedbackBanner: document.getElementById('auth-feedback-banner'),
+  authForm: document.getElementById('auth-form'),
+  authUsernameGroup: document.getElementById('auth-username-group'),
+  authUsernameInput: document.getElementById('auth-username-input'),
+  authEmailInput: document.getElementById('auth-email-input'),
+  authPasswordInput: document.getElementById('auth-password-input'),
+  btnAuthSubmit: document.getElementById('btn-auth-submit'),
+  authVerifyView: document.getElementById('auth-verify-view'),
+  authVerifyEmailLabel: document.getElementById('auth-verify-email-label'),
+  authVerifyFeedback: document.getElementById('auth-verify-feedback'),
+  btnResendVerification: document.getElementById('btn-resend-verification'),
+  btnBackToSignin: document.getElementById('btn-back-to-signin'),
+
+  profileModal: document.getElementById('profile-modal'),
+  btnCloseProfileModal: document.getElementById('btn-close-profile-modal'),
+  profileModalAvatar: document.getElementById('profile-modal-avatar'),
+  profileModalUsername: document.getElementById('profile-modal-username'),
+  profileModalEmail: document.getElementById('profile-modal-email'),
+  profileEloBullet: document.getElementById('profile-elo-bullet'),
+  profileEloBlitz: document.getElementById('profile-elo-blitz'),
+  profileEloRapid: document.getElementById('profile-elo-rapid'),
+  profileStatWins: document.getElementById('profile-stat-wins'),
+  profileStatLosses: document.getElementById('profile-stat-losses'),
+  profileStatDraws: document.getElementById('profile-stat-draws'),
+  profileStatWinrate: document.getElementById('profile-stat-winrate'),
+  btnRefreshProfile: document.getElementById('btn-refresh-profile'),
+  btnSignOut: document.getElementById('btn-sign-out')
 };
 
 /* ==========================================================================
@@ -936,9 +1063,14 @@ function teardownP2PSession({ notifyPeer = true } = {}) {
 }
 
 function switchSetupMode(mode, { openSetupTab = false } = {}) {
-  const nextMode = mode === 'p2p' ? 'p2p' : 'ai';
+  const nextMode = mode === 'p2p' ? 'p2p' : mode === 'ranked' ? 'ranked' : 'ai';
   state.setupMode = nextMode;
   state.p2pLobbyErrorMsg = '';
+  state.rankedLobbyErrorMsg = '';
+
+  if (nextMode === 'ranked' && !state.leaderboardLoadedOnce && !state.leaderboardLoading) {
+    refreshLeaderboard();
+  }
 
   if (openSetupTab && state.activeTab !== 'setup') {
     switchTab('setup');
@@ -947,8 +1079,9 @@ function switchSetupMode(mode, { openSetupTab = false } = {}) {
 
   // Update idle preview clocks & player card when no match has started yet
   if (!state.matchActive && state.moveRecords.length === 0 && !state.isSampleGame) {
-    if (nextMode === 'ai' && !state.p2pHostingWaiting && !state.p2pConnected) {
+    if (nextMode === 'ai' && !state.p2pHostingWaiting && !state.p2pConnected && !state.rankedSearching) {
       state.isMultiplayer = false;
+      state.isRanked = false;
       const side = state.setupSide === 'b' ? 'b' : 'w';
       state.playerColor = side;
       state.orientation = side;
@@ -956,6 +1089,14 @@ function switchSetupMode(mode, { openSetupTab = false } = {}) {
       state.initialTimeMs = state.setupSeconds * 1000;
       state.incrementMs = state.setupSeconds > 0 ? state.setupIncrement * 1000 : 0;
       state.clocksMs = { w: state.setupSeconds * 1000, b: state.setupSeconds * 1000 };
+    } else if (nextMode === 'ranked' && !state.isRanked) {
+      const tc = getRankedTimeControl(state.rankedTimeCode);
+      state.playerColor = 'w';
+      state.orientation = 'w';
+      state.unlimitedTime = false;
+      state.initialTimeMs = tc.seconds * 1000;
+      state.incrementMs = tc.increment * 1000;
+      state.clocksMs = { w: tc.seconds * 1000, b: tc.seconds * 1000 };
     } else if (nextMode === 'p2p' && !state.p2pConnected) {
       const side = state.p2pSetupSide === 'b' ? 'b' : 'w';
       state.playerColor = side;
@@ -1148,7 +1289,7 @@ function executeMultiplayerRematch() {
   });
 }
 
-function concludeDrawByAgreement() {
+function concludeDrawByAgreement({ isRemote = false } = {}) {
   clearP2PInfoAlertTimer();
   state.matchActive = false;
   state.aiThinking = false;
@@ -1174,10 +1315,16 @@ function concludeDrawByAgreement() {
   audio.playGameOver('draw');
   renderAll();
   showGameOverModal();
+
+  if (state.isRanked) {
+    applyRankedGameOverElo('draw', 'draw_agreement', { isRemoteTrigger: isRemote });
+  }
 }
 
 function handleOfferDrawClick() {
-  if (!state.isMultiplayer || !state.p2pConnected || !state.matchActive || state.gameOver) {
+  const canDrawP2p = state.isMultiplayer && state.p2pConnected;
+  const canDrawRanked = state.isRanked && Boolean(state.rankedMatchId);
+  if ((!canDrawP2p && !canDrawRanked) || !state.matchActive || state.gameOver) {
     return;
   }
   if (state.drawOfferReceived) {
@@ -1187,22 +1334,35 @@ function handleOfferDrawClick() {
   if (state.drawOfferSent) return;
 
   state.drawOfferSent = true;
-  multiplayer.send({ type: 'DRAW_OFFER' });
+  if (state.isRanked) {
+    ranked.publishDrawState(state.playerColor);
+  } else {
+    multiplayer.send({ type: 'DRAW_OFFER' });
+  }
   renderAll();
 }
 
 function respondToDrawOffer(accepted) {
-  if (!state.isMultiplayer || !state.drawOfferReceived) return;
+  if ((!state.isMultiplayer && !state.isRanked) || !state.drawOfferReceived) return;
   state.drawOfferReceived = false;
   if (state.p2pAlert && state.p2pAlert.type === 'draw-offer') {
     state.p2pAlert = null;
   }
 
   if (accepted) {
-    multiplayer.send({ type: 'DRAW_ACCEPT' });
-    concludeDrawByAgreement();
+    if (state.isRanked) {
+      concludeDrawByAgreement({ isRemote: false });
+    } else {
+      multiplayer.send({ type: 'DRAW_ACCEPT' });
+      concludeDrawByAgreement({ isRemote: false });
+    }
   } else {
-    multiplayer.send({ type: 'DRAW_DECLINE' });
+    if (state.isRanked) {
+      const oppColor = state.playerColor === 'w' ? 'b' : 'w';
+      ranked.publishDrawState(`declined_${oppColor}`);
+    } else {
+      multiplayer.send({ type: 'DRAW_DECLINE' });
+    }
     renderAll();
   }
 }
@@ -1468,6 +1628,667 @@ function handleMultiplayerPacket(pkt) {
 }
 
 /* ==========================================================================
+   Supabase Auth, Profile Stats, Ranked ELO Matchmaking & Top-15 Leaderboard
+   ========================================================================== */
+
+let rankedSearchTickId = null;
+
+function stopRankedSearchTimer() {
+  if (rankedSearchTickId !== null) {
+    clearInterval(rankedSearchTickId);
+    rankedSearchTickId = null;
+  }
+}
+
+function startRankedSearchTimer() {
+  stopRankedSearchTimer();
+  const updateTimerText = () => {
+    if (!state.rankedSearching || !dom.rankedSearchTimer) return;
+    const elapsedSec = Math.max(
+      0,
+      Math.floor((Date.now() - (state.rankedSearchStartedAt || Date.now())) / 1000)
+    );
+    const mins = Math.floor(elapsedSec / 60);
+    const secs = String(elapsedSec % 60).padStart(2, '0');
+    dom.rankedSearchTimer.textContent = `${mins}:${secs}`;
+  };
+  updateTimerText();
+  rankedSearchTickId = setInterval(updateTimerText, 1000);
+}
+
+const ranked =
+  typeof RankedMultiplayerManager === 'function'
+    ? new RankedMultiplayerManager({
+        onAuthChange({ user, profile, isVerified, unverifiedEmail, missingSchema }) {
+          state.authUser = user;
+          state.authProfile = profile;
+          state.authVerified = Boolean(isVerified);
+          state.authUnverifiedEmail = unverifiedEmail || null;
+          if (missingSchema) {
+            state.rankedMissingSchema = true;
+          }
+
+          if (state.authVerified && dom.authModal && !dom.authModal.classList.contains('hidden')) {
+            closeAuthModal();
+          }
+
+          renderAccountControls();
+          renderRankedLobby();
+          renderPlayerCards();
+          renderLeaderboard();
+          if (state.setupMode === 'ranked' && !state.leaderboardLoadedOnce) {
+            refreshLeaderboard();
+          }
+        },
+
+        onQueueStateChange({ searching, timeControl, myElo, minElo, maxElo }) {
+          state.rankedSearching = Boolean(searching);
+          if (searching) {
+            state.rankedSearchStartedAt = Date.now();
+            if (timeControl && dom.rankedSearchMeta) {
+              const rangeLabel =
+                minElo === 0 && maxElo >= 9999 ? 'Any ELO' : `${minElo} – ${maxElo} ELO`;
+              dom.rankedSearchMeta.textContent = `${timeControl.label} • Your ELO ${myElo} (${rangeLabel})`;
+            }
+            startRankedSearchTimer();
+          } else {
+            stopRankedSearchTimer();
+          }
+          renderTopbarModeTabs();
+          renderRankedLobby();
+        },
+
+        onMatchFound(matchCtx) {
+          stopRankedSearchTimer();
+          state.rankedSearching = false;
+          startRankedMatchFromPairing(matchCtx);
+        },
+
+        onMatchUpdate(matchRow, broadcastEvent) {
+          handleRankedMatchUpdate(matchRow, broadcastEvent);
+        },
+
+        onError({ message, missingSchema }) {
+          if (missingSchema) {
+            state.rankedMissingSchema = true;
+          }
+          state.rankedLobbyErrorMsg = message || 'Ranked matchmaking error occurred.';
+          renderRankedLobby();
+        }
+      })
+    : null;
+
+function openAuthModal(mode = 'signin') {
+  state.authModalMode = mode === 'signup' ? 'signup' : 'signin';
+  dom.authFormView.classList.remove('hidden');
+  dom.authVerifyView.classList.add('hidden');
+  clearAuthFeedback();
+  syncAuthModalModeUi();
+  dom.authModal.classList.remove('hidden');
+  if (state.authModalMode === 'signup' && dom.authUsernameInput) {
+    dom.authUsernameInput.focus();
+  } else if (dom.authEmailInput) {
+    dom.authEmailInput.focus();
+  }
+}
+
+function openVerifyEmailView(email) {
+  state.authUnverifiedEmail = email || state.authUnverifiedEmail || '';
+  dom.authVerifyEmailLabel.textContent = state.authUnverifiedEmail || 'your inbox';
+  dom.authVerifyFeedback.classList.add('hidden');
+  dom.authVerifyFeedback.classList.remove('is-success');
+  dom.authVerifyFeedback.textContent = '';
+  dom.authFormView.classList.add('hidden');
+  dom.authVerifyView.classList.remove('hidden');
+  dom.authModal.classList.remove('hidden');
+}
+
+function closeAuthModal() {
+  dom.authModal.classList.add('hidden');
+}
+
+function clearAuthFeedback() {
+  dom.authFeedbackBanner.textContent = '';
+  dom.authFeedbackBanner.classList.add('hidden');
+  dom.authFeedbackBanner.classList.remove('is-success');
+}
+
+function showAuthFeedback(message, { isSuccess = false, inVerify = false } = {}) {
+  const el = inVerify ? dom.authVerifyFeedback : dom.authFeedbackBanner;
+  if (!el) return;
+  el.textContent = message;
+  el.classList.toggle('is-success', Boolean(isSuccess));
+  el.classList.remove('hidden');
+}
+
+function syncAuthModalModeUi() {
+  const isSignup = state.authModalMode === 'signup';
+  dom.authTabSignin.classList.toggle('active', !isSignup);
+  dom.authTabSignin.setAttribute('aria-selected', String(!isSignup));
+  dom.authTabSignup.classList.toggle('active', isSignup);
+  dom.authTabSignup.setAttribute('aria-selected', String(isSignup));
+  dom.authUsernameGroup.classList.toggle('hidden', !isSignup);
+  dom.authPasswordInput.setAttribute(
+    'autocomplete',
+    isSignup ? 'new-password' : 'current-password'
+  );
+  dom.btnAuthSubmit.disabled = state.authBusy;
+  dom.btnAuthSubmit.textContent = state.authBusy
+    ? isSignup
+      ? 'Creating Account...'
+      : 'Signing In...'
+    : isSignup
+      ? 'Create Account'
+      : 'Sign In';
+}
+
+async function handleAuthFormSubmit(e) {
+  e.preventDefault();
+  if (!ranked || state.authBusy) return;
+
+  clearAuthFeedback();
+  const email = (dom.authEmailInput.value || '').trim();
+  const password = dom.authPasswordInput.value || '';
+  const username = (dom.authUsernameInput.value || '').trim();
+
+  state.authBusy = true;
+  syncAuthModalModeUi();
+
+  try {
+    if (state.authModalMode === 'signup') {
+      const res = await ranked.signUp({ username, email, password });
+      if (res.requiresVerification) {
+        openVerifyEmailView(res.email);
+      } else {
+        closeAuthModal();
+      }
+    } else {
+      const res = await ranked.signIn({ email, password });
+      if (res.requiresVerification) {
+        openVerifyEmailView(res.email);
+      } else {
+        closeAuthModal();
+      }
+    }
+  } catch (err) {
+    showAuthFeedback(err?.message || 'Authentication failed.');
+  } finally {
+    state.authBusy = false;
+    syncAuthModalModeUi();
+  }
+}
+
+async function handleResendVerificationClick() {
+  if (!ranked || !state.authUnverifiedEmail) return;
+  dom.btnResendVerification.disabled = true;
+  dom.btnResendVerification.textContent = 'Sending...';
+  try {
+    await ranked.resendVerificationEmail(state.authUnverifiedEmail);
+    showAuthFeedback(
+      'Confirmation email resent! Check your inbox and spam folder.',
+      { isSuccess: true, inVerify: true }
+    );
+  } catch (err) {
+    showAuthFeedback(err?.message || 'Could not resend confirmation email.', {
+      isSuccess: false,
+      inVerify: true
+    });
+  } finally {
+    dom.btnResendVerification.disabled = false;
+    dom.btnResendVerification.textContent = 'Resend Confirmation Email';
+  }
+}
+
+function openProfileModal() {
+  if (!state.authVerified || !state.authProfile) {
+    openAuthModal('signin');
+    return;
+  }
+  renderProfileModal();
+  dom.profileModal.classList.remove('hidden');
+}
+
+function closeProfileModal() {
+  dom.profileModal.classList.add('hidden');
+}
+
+function renderProfileModal() {
+  const prof = state.authProfile;
+  if (!prof) return;
+  dom.profileModalAvatar.textContent = getAvatarInitialsForName(prof.username);
+  dom.profileModalUsername.textContent = prof.username;
+  dom.profileModalEmail.textContent = state.authUser?.email
+    ? `${state.authUser.email} • Verified`
+    : 'Verified Ranked Account';
+  dom.profileEloBullet.textContent = String(prof.elo_bullet);
+  dom.profileEloBlitz.textContent = String(prof.elo_blitz);
+  dom.profileEloRapid.textContent = String(prof.elo_rapid);
+  dom.profileStatWins.textContent = String(prof.wins);
+  dom.profileStatLosses.textContent = String(prof.losses);
+  dom.profileStatDraws.textContent = String(prof.draws);
+
+  const totalGames = prof.wins + prof.losses + prof.draws;
+  dom.profileStatWinrate.textContent =
+    totalGames > 0 ? `${Math.round((prof.wins / totalGames) * 100)}%` : '--%';
+}
+
+async function handleSignOutClick() {
+  if (!ranked) return;
+  closeProfileModal();
+  if (state.isRanked && state.matchActive && !state.gameOver) {
+    handleResign();
+  }
+  await ranked.signOut();
+  state.rankedSearching = false;
+  state.isRanked = false;
+  state.rankedMatchId = null;
+  stopRankedSearchTimer();
+  renderAll();
+}
+
+function selectRankedTimeControl(code) {
+  const tc = getRankedTimeControl(code);
+  state.rankedTimeCode = tc.code;
+  state.rankedCategory = tc.category;
+  state.leaderboardCategory = tc.category;
+
+  for (const btn of dom.rankedTimeSelector.querySelectorAll('.time-option')) {
+    btn.classList.toggle('active', btn.dataset.tc === tc.code);
+  }
+  if (!state.matchActive && state.moveRecords.length === 0 && state.setupMode === 'ranked') {
+    state.unlimitedTime = false;
+    state.initialTimeMs = tc.seconds * 1000;
+    state.incrementMs = tc.increment * 1000;
+    state.clocksMs = { w: tc.seconds * 1000, b: tc.seconds * 1000 };
+    renderClocks();
+  }
+  renderAccountControls();
+  renderRankedLobby();
+  refreshLeaderboard();
+}
+
+function selectRankedRange(rangeId) {
+  state.rankedRange = rangeId || '250';
+  for (const btn of dom.rankedRangeSelector.querySelectorAll('.range-option')) {
+    btn.classList.toggle('active', btn.dataset.range === state.rankedRange);
+  }
+  renderPlayerCards();
+}
+
+async function handleFindRankedMatch() {
+  if (!ranked) return;
+  audio.ensureContext();
+  if (!state.authVerified || !state.authUser) {
+    openAuthModal('signin');
+    return;
+  }
+
+  if (state.p2pConnected || state.p2pHostingWaiting || state.p2pCreatingRoom || state.p2pJoining) {
+    teardownP2PSession({ notifyPeer: true });
+  }
+
+  state.rankedLobbyErrorMsg = '';
+  dom.btnFindRankedMatch.disabled = true;
+  dom.btnFindRankedMatch.textContent = 'Matching...';
+
+  try {
+    await ranked.findRankedMatch({
+      timeControlCode: state.rankedTimeCode,
+      rangeSetting: state.rankedRange
+    });
+  } catch (err) {
+    state.rankedLobbyErrorMsg = err?.message || 'Unable to start ranked matchmaking.';
+  } finally {
+    dom.btnFindRankedMatch.disabled = false;
+    dom.btnFindRankedMatch.textContent = 'Find Ranked Match';
+    renderRankedLobby();
+  }
+}
+
+async function handleCancelRankedQueue() {
+  if (!ranked) return;
+  stopRankedSearchTimer();
+  await ranked.cancelMatchmaking();
+  state.rankedSearching = false;
+  renderAll();
+}
+
+function startRankedMatchFromPairing(matchCtx) {
+  clearP2PInfoAlertTimer();
+  if (state.p2pConnected || state.p2pHostingWaiting) {
+    teardownP2PSession({ notifyPeer: true });
+  }
+
+  state.isRanked = true;
+  state.isMultiplayer = false;
+  state.rankedMatchId = matchCtx.matchId;
+  state.rankedCategory = matchCtx.category || 'rapid';
+  state.rankedTimeCode = matchCtx.timeControlCode || state.rankedTimeCode;
+  state.rankedMyElo = matchCtx.myElo;
+  state.rankedOpponentElo = matchCtx.opponentElo;
+  state.rankedOpponentUsername = matchCtx.opponentUsername || 'Opponent';
+  state.rankedEloSummary = null;
+  state.rankedLobbyErrorMsg = '';
+  state.p2pAlert = null;
+
+  resetBoardState({
+    playerColor: matchCtx.myColor,
+    level: state.setupLevel,
+    seconds: matchCtx.seconds,
+    increment: matchCtx.increment,
+    startActive: true,
+    isMultiplayer: false,
+    isRanked: true
+  });
+
+  switchTab('play');
+  audio.playGameStart();
+  if (!state.unlimitedTime) {
+    startClockLoop();
+  }
+  renderAll();
+}
+
+function handleRankedMatchUpdate(matchRow, broadcastEvent) {
+  if (!state.isRanked || !state.rankedMatchId) return;
+  if (matchRow && matchRow.id !== state.rankedMatchId) return;
+
+  const oppColor = state.playerColor === 'w' ? 'b' : 'w';
+
+  // 1) Fast broadcast events (low-latency move, draw offer, or immediate game over)
+  if (broadcastEvent) {
+    if (broadcastEvent.type === 'MOVE' && broadcastEvent.moveEntry) {
+      const m = broadcastEvent.moveEntry;
+      if (
+        state.matchActive &&
+        !state.gameOver &&
+        m.ply === state.moveRecords.length + 1 &&
+        state.chess.turn() !== state.playerColor
+      ) {
+        commitMove({
+          from: m.from,
+          to: m.to,
+          promotion: m.promotion || undefined,
+          isRemote: true,
+          syncClocks: {
+            w: broadcastEvent.whiteTimeMs,
+            b: broadcastEvent.blackTimeMs
+          }
+        });
+      }
+      return;
+    }
+
+    if (broadcastEvent.type === 'DRAW_STATE' && state.matchActive && !state.gameOver) {
+      const offerBy = broadcastEvent.drawOfferBy;
+      if (offerBy === oppColor && !state.drawOfferReceived) {
+        clearP2PInfoAlertTimer();
+        state.drawOfferReceived = true;
+        state.p2pAlert = {
+          type: 'draw-offer',
+          text: `${getOpponentNickname()} offered a draw`
+        };
+        audio.playPremoveQueue();
+        renderAll();
+      } else if (offerBy === `declined_${state.playerColor}` && state.drawOfferSent) {
+        state.drawOfferSent = false;
+        showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the draw offer`);
+        renderLiveHeader();
+      }
+      return;
+    }
+
+    if (broadcastEvent.type === 'GAME_OVER' && !state.gameOver) {
+      concludeRankedFromRemote(broadcastEvent.winner, broadcastEvent.reason);
+      return;
+    }
+  }
+
+  if (!matchRow) return;
+
+  // 2) Authoritative Postgres UPDATE catch-up for any missed moves
+  if (
+    Array.isArray(matchRow.moves) &&
+    matchRow.moves.length > state.moveRecords.length &&
+    state.matchActive &&
+    !state.gameOver
+  ) {
+    for (let k = state.moveRecords.length; k < matchRow.moves.length; k++) {
+      const mv = matchRow.moves[k];
+      if (!mv || !mv.from || !mv.to) break;
+      commitMove({
+        from: mv.from,
+        to: mv.to,
+        promotion: mv.promotion || undefined,
+        isRemote: true,
+        syncClocks: {
+          w: typeof mv.whiteTimeMs === 'number' ? mv.whiteTimeMs : matchRow.white_time_ms,
+          b: typeof mv.blackTimeMs === 'number' ? mv.blackTimeMs : matchRow.black_time_ms
+        }
+      });
+    }
+  }
+
+  // 3) Sync draw offer state persisted in Postgres
+  if (state.matchActive && !state.gameOver) {
+    if (matchRow.draw_offer_by === oppColor && !state.drawOfferReceived) {
+      clearP2PInfoAlertTimer();
+      state.drawOfferReceived = true;
+      state.p2pAlert = {
+        type: 'draw-offer',
+        text: `${getOpponentNickname()} offered a draw`
+      };
+      audio.playPremoveQueue();
+      renderAll();
+    } else if (
+      matchRow.draw_offer_by === `declined_${state.playerColor}` &&
+      state.drawOfferSent
+    ) {
+      state.drawOfferSent = false;
+      showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the draw offer`);
+      renderLiveHeader();
+    }
+  }
+
+  // 4) Sync completed status from Postgres
+  if (matchRow.status === 'completed' && !state.gameOver) {
+    concludeRankedFromRemote(matchRow.winner || 'draw', matchRow.result_reason || 'completed');
+  }
+}
+
+function concludeRankedFromRemote(winner, reason) {
+  if (state.gameOver) return;
+  if (reason === 'draw_agreement' || winner === 'draw') {
+    concludeDrawByAgreement({ isRemote: true });
+    return;
+  }
+  if (reason === 'resignation') {
+    const loserColor = winner === 'w' ? 'b' : 'w';
+    handleResign({ isRemote: true, resignedColor: loserColor });
+    return;
+  }
+  if (reason === 'timeout') {
+    const flaggedColor = winner === 'w' ? 'b' : 'w';
+    handleFlagTimeout(flaggedColor, { isRemote: true });
+    return;
+  }
+
+  // Fallback generic conclusion (e.g. checkmate already detected or remote end)
+  state.matchActive = false;
+  clearPremove(false);
+  stopClockLoop();
+  const playerWon = winner === state.playerColor;
+  const nick = getPlayerNickname();
+  const opp = getOpponentNickname();
+  state.gameOver = {
+    outcome: playerWon ? 'win' : 'loss',
+    winner,
+    badge: playerWon ? 'RANKED VICTORY' : 'MATCH COMPLETE',
+    title: playerWon ? `${nick} Wins!` : `${opp} Wins!`,
+    subtitle: playerWon ? `${nick} won the ranked match` : `${opp} won the ranked match`
+  };
+  audio.playGameOver(playerWon ? 'win' : 'loss');
+  renderAll();
+  showGameOverModal();
+  applyRankedGameOverElo(winner, reason || 'completed', { isRemoteTrigger: true });
+}
+
+async function applyRankedGameOverElo(winner, reason, { isRemoteTrigger = false } = {}) {
+  if (!ranked || !state.isRanked || !state.rankedMatchId) return;
+  try {
+    const summary = await ranked.finalizeMatch({
+      winner: winner || 'draw',
+      reason: reason || 'completed',
+      finalFen: state.chess.fen(),
+      whiteTimeMs: Math.max(0, Math.round(state.clocksMs.w)),
+      blackTimeMs: Math.max(0, Math.round(state.clocksMs.b)),
+      isRemoteTrigger
+    });
+    if (summary) {
+      state.rankedEloSummary = summary;
+      state.rankedMyElo = summary.eloAfter;
+      syncGameOverModalButtons();
+      renderAccountControls();
+      renderRankedLobby();
+      renderProfileModal();
+      refreshLeaderboard();
+    }
+  } catch (err) {
+    console.warn('Ranked ELO finalize error:', err);
+  }
+}
+
+async function refreshLeaderboard(forceCategory = null) {
+  if (!ranked) return;
+  if (forceCategory) {
+    state.leaderboardCategory = forceCategory;
+  }
+  state.leaderboardLoading = true;
+  state.leaderboardError = '';
+  renderLeaderboard();
+
+  try {
+    const rows = await ranked.fetchLeaderboard(state.leaderboardCategory, 15);
+    state.leaderboardRows = rows;
+    state.leaderboardLoadedOnce = true;
+    state.rankedMissingSchema = false;
+  } catch (err) {
+    state.leaderboardError = err?.message || 'Unable to load leaderboard.';
+    if (ranked.missingSchema) {
+      state.rankedMissingSchema = true;
+      renderRankedLobby();
+    }
+  } finally {
+    state.leaderboardLoading = false;
+    renderLeaderboard();
+  }
+}
+
+function renderLeaderboard() {
+  if (!dom.leaderboardList || !dom.leaderboardStatus) return;
+
+  const catTitle =
+    state.leaderboardCategory === 'bullet'
+      ? 'Bullet'
+      : state.leaderboardCategory === 'blitz'
+        ? 'Blitz'
+        : 'Rapid';
+  if (dom.leaderboardCatBadge) {
+    dom.leaderboardCatBadge.textContent = catTitle;
+  }
+  if (dom.leaderboardCatTabs) {
+    for (const btn of dom.leaderboardCatTabs.querySelectorAll('.lb-cat-tab')) {
+      btn.classList.toggle('active', btn.dataset.lbCat === state.leaderboardCategory);
+    }
+  }
+  if (dom.btnRefreshLeaderboard) {
+    dom.btnRefreshLeaderboard.disabled = state.leaderboardLoading;
+  }
+
+  dom.leaderboardList.innerHTML = '';
+
+  if (state.leaderboardLoading && state.leaderboardRows.length === 0) {
+    dom.leaderboardStatus.textContent = `Loading top ${catTitle} players...`;
+    dom.leaderboardStatus.classList.remove('hidden');
+    return;
+  }
+
+  if (state.leaderboardError) {
+    dom.leaderboardStatus.textContent = state.leaderboardError;
+    dom.leaderboardStatus.classList.remove('hidden');
+    return;
+  }
+
+  if (!state.leaderboardRows || state.leaderboardRows.length === 0) {
+    dom.leaderboardStatus.textContent =
+      'No ranked players yet — create an account and claim #1!';
+    dom.leaderboardStatus.classList.remove('hidden');
+    return;
+  }
+
+  dom.leaderboardStatus.classList.add('hidden');
+  const myId = state.authUser ? state.authUser.id : null;
+  const frag = document.createDocumentFragment();
+
+  for (const row of state.leaderboardRows) {
+    const isMe = Boolean(myId && row.id === myId);
+    const rowEl = document.createElement('div');
+    rowEl.className = `leaderboard-row${isMe ? ' is-me' : ''}`;
+
+    const rankBadge = document.createElement('span');
+    rankBadge.className = `lb-rank-badge${row.rank <= 3 ? ` rank-${row.rank}` : ''}`;
+    rankBadge.textContent = `#${row.rank}`;
+
+    const playerCell = document.createElement('div');
+    playerCell.className = 'lb-player-cell';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'lb-username';
+    nameSpan.textContent = row.username;
+    playerCell.appendChild(nameSpan);
+    if (isMe) {
+      const meTag = document.createElement('span');
+      meTag.className = 'lb-me-tag';
+      meTag.textContent = 'YOU';
+      playerCell.appendChild(meTag);
+    }
+
+    const eloCell = document.createElement('span');
+    eloCell.className = 'lb-elo-cell';
+    eloCell.textContent = String(row.elo);
+
+    const wldCell = document.createElement('span');
+    wldCell.className = 'lb-wld-cell';
+    wldCell.textContent = `${row.wins}/${row.losses}/${row.draws}`;
+
+    rowEl.appendChild(rankBadge);
+    rowEl.appendChild(playerCell);
+    rowEl.appendChild(eloCell);
+    rowEl.appendChild(wldCell);
+    frag.appendChild(rowEl);
+  }
+
+  dom.leaderboardList.appendChild(frag);
+}
+
+async function handleCopySqlSchema() {
+  try {
+    const resp = await fetch('./supabase_schema.sql');
+    const sqlText = resp.ok ? await resp.text() : 'See supabase_schema.sql in project root.';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(sqlText);
+    }
+    dom.btnCopySqlSchema.textContent = 'Copied SQL Schema!';
+    setTimeout(() => {
+      if (dom.btnCopySqlSchema) {
+        dom.btnCopySqlSchema.textContent = 'Copy Supabase SQL Schema';
+      }
+    }, 2000);
+  } catch {
+    dom.btnCopySqlSchema.textContent = 'Open supabase_schema.sql in repo';
+  }
+}
+
+/* ==========================================================================
    Match Initialization & Reset
    ========================================================================== */
 
@@ -1493,7 +2314,8 @@ function resetBoardState({
   seconds = 600,
   increment = 0,
   startActive = true,
-  isMultiplayer = false
+  isMultiplayer = false,
+  isRanked = false
 } = {}) {
   matchGeneration++;
   engine.abortActiveTasks();
@@ -1504,6 +2326,11 @@ function resetBoardState({
 
   state.chess = new Chess();
   state.isMultiplayer = isMultiplayer;
+  state.isRanked = isRanked;
+  if (!isRanked) {
+    state.rankedMatchId = null;
+    state.rankedEloSummary = null;
+  }
   state.playerColor = playerColor;
   state.orientation = playerColor;
   state.difficultyLevel = level;
@@ -1536,12 +2363,15 @@ function resetBoardState({
   state.rematchOfferReceived = false;
 
   state.analysisRunning = false;
+  state.analysisPartialEvals = [];
   state.analysisResult = null;
 
+  dom.analysisProgressCard.classList.remove('is-active');
+  dom.analysisProgressCard.classList.add('hidden');
   dom.promotionModal.classList.add('hidden');
   dom.gameoverOverlay.classList.add('hidden');
 
-  if (!isMultiplayer) {
+  if (!isMultiplayer && !isRanked) {
     engine.startNewGame().catch(() => {});
   }
 }
@@ -1550,6 +2380,12 @@ function startNewMatchFromSetup() {
   audio.ensureContext();
   if (state.p2pConnected || state.p2pHostingWaiting || state.p2pCreatingRoom || state.p2pJoining) {
     teardownP2PSession({ notifyPeer: true });
+  }
+  if (ranked && (state.rankedSearching || state.isRanked)) {
+    ranked.cancelMatchmaking({ silent: true });
+    ranked.leaveActiveMatchChannel();
+    state.rankedSearching = false;
+    stopRankedSearchTimer();
   }
   state.setupMode = 'ai';
   state.p2pAlert = null;
@@ -1563,7 +2399,8 @@ function startNewMatchFromSetup() {
     seconds: state.setupSeconds,
     increment: state.setupIncrement,
     startActive: true,
-    isMultiplayer: false
+    isMultiplayer: false,
+    isRanked: false
   });
 
   switchTab('play');
@@ -1591,7 +2428,7 @@ function canUserMoveNow() {
 
   // Allow seamless instant move from initial Stockfish setup board if White pieces are dragged directly
   if (!state.matchActive && state.moveRecords.length === 0) {
-    if (state.setupMode !== 'ai' || state.isMultiplayer) return false;
+    if (state.setupMode !== 'ai' || isOnlineHumanMatch()) return false;
     return state.chess.turn() === 'w' && state.setupSide !== 'b';
   }
   return state.matchActive && state.chess.turn() === state.playerColor;
@@ -2056,6 +2893,26 @@ function commitMove({
     });
   }
 
+  // Publish local move (including auto-executed premoves!) to Supabase Realtime for Ranked matches
+  if (state.isRanked && !isRemote && state.rankedMatchId && ranked) {
+    ranked.publishMove({
+      moveEntry: {
+        ply,
+        from: moveObj.from,
+        to: moveObj.to,
+        promotion: moveObj.promotion || null,
+        san: moveObj.san,
+        color: moveObj.color,
+        whiteTimeMs: Math.max(0, Math.round(state.clocksMs.w)),
+        blackTimeMs: Math.max(0, Math.round(state.clocksMs.b))
+      },
+      fen: snapshot.fen,
+      turn: state.chess.turn(),
+      whiteTimeMs: Math.max(0, Math.round(state.clocksMs.w)),
+      blackTimeMs: Math.max(0, Math.round(state.clocksMs.b))
+    });
+  }
+
   audio.playForMove(moveObj, {
     inCheck: snapshot.inCheck,
     isGameOver: over,
@@ -2105,10 +2962,10 @@ function commitMove({
     // Keep virtual board state synchronized with current state.chess + any remaining premoveQueue
     rebuildVirtualPremoveState();
 
-    if (!state.isMultiplayer && state.showLiveEval && state.chess.turn() === state.playerColor) {
+    if (!isOnlineHumanMatch() && state.showLiveEval && state.chess.turn() === state.playerColor) {
       updateOptionalLiveEval();
     }
-    if (state.matchActive && !state.isMultiplayer && state.chess.turn() !== state.playerColor) {
+    if (state.matchActive && !isOnlineHumanMatch() && state.chess.turn() !== state.playerColor) {
       triggerAiTurn();
     }
   }
@@ -2272,34 +3129,41 @@ function concludeGameFromBoardRules() {
   const oppName = getOpponentDisplayName();
   const c = state.chess;
   let winner = null;
+  let reason = 'draw';
   let title = 'Game Drawn';
   let subtitle = 'Draw';
   let badge = 'DRAW';
 
   if (c.isCheckmate()) {
     winner = c.turn() === 'w' ? 'b' : 'w';
+    reason = 'checkmate';
     const winnerLabel = winner === 'w' ? 'White' : 'Black';
     const playerWon = winner === state.playerColor;
     badge = playerWon ? 'VICTORY' : 'CHECKMATE';
-    title = playerWon ? `${nick} Wins!` : state.isMultiplayer ? `${oppName} Wins!` : 'Checkmate';
+    title = playerWon ? `${nick} Wins!` : isOnlineHumanMatch() ? `${oppName} Wins!` : 'Checkmate';
     subtitle = playerWon
       ? `${nick} (${winnerLabel}) wins by checkmate`
       : `${oppName} (${winnerLabel}) wins by checkmate`;
   } else if (c.isStalemate()) {
+    reason = 'stalemate';
     title = 'Stalemate';
     subtitle = 'Game drawn by stalemate';
   } else if (c.isThreefoldRepetition()) {
+    reason = 'repetition';
     title = 'Repetition Draw';
     subtitle = 'Game drawn by threefold repetition';
   } else if (c.isInsufficientMaterial()) {
+    reason = 'insufficient';
     title = 'Insufficient Material';
     subtitle = 'Neither side has sufficient mating material';
   } else if (c.isDraw()) {
     const halfmoveClock = parseInt(c.fen().split(' ')[4] || '0', 10);
     if (halfmoveClock >= 100) {
+      reason = 'fifty_move';
       title = '50-Move Rule';
       subtitle = 'Game drawn by the 50-move rule';
     } else {
+      reason = 'draw';
       title = 'Game Drawn';
       subtitle = 'Draw by chess rules';
     }
@@ -2311,6 +3175,10 @@ function concludeGameFromBoardRules() {
   state.gameOver = { outcome, winner, title, subtitle, badge };
   audio.playGameOver(outcome);
   showGameOverModal();
+
+  if (state.isRanked) {
+    applyRankedGameOverElo(winner || 'draw', reason);
+  }
 }
 
 function handleFlagTimeout(flaggedColor, { isRemote = false } = {}) {
@@ -2365,11 +3233,11 @@ function handleFlagTimeout(flaggedColor, { isRemote = false } = {}) {
       badge: 'TIME OUT',
       title: playerWon
         ? `${nick} Won on Time!`
-        : state.isMultiplayer
+        : isOnlineHumanMatch()
           ? `${oppName} Won on Time!`
           : 'Time Out',
       subtitle: playerWon
-        ? state.isMultiplayer
+        ? isOnlineHumanMatch()
           ? `${oppName} flagged — ${nick} (${otherLabel}) wins on time`
           : `${nick} (${otherLabel}) wins on time`
         : `${nick} flagged — ${oppName} wins on time`
@@ -2379,6 +3247,12 @@ function handleFlagTimeout(flaggedColor, { isRemote = false } = {}) {
 
   renderAll();
   showGameOverModal();
+
+  if (state.isRanked) {
+    applyRankedGameOverElo(state.gameOver.winner || 'draw', 'timeout', {
+      isRemoteTrigger: isRemote
+    });
+  }
 }
 
 function handleResign({ isRemote = false, resignedColor = null } = {}) {
@@ -2437,9 +3311,37 @@ function handleResign({ isRemote = false, resignedColor = null } = {}) {
 
   renderAll();
   showGameOverModal();
+
+  if (state.isRanked) {
+    applyRankedGameOverElo(winnerColor, 'resignation', {
+      isRemoteTrigger: isRemote
+    });
+  }
 }
 
 function syncGameOverModalButtons() {
+  if (dom.gameoverEloPill) {
+    if (state.isRanked && state.rankedEloSummary) {
+      const s = state.rankedEloSummary;
+      dom.gameoverEloPill.textContent = s.formatted;
+      dom.gameoverEloPill.classList.remove('hidden', 'elo-gain', 'elo-loss', 'elo-neutral');
+      if (s.delta > 0) {
+        dom.gameoverEloPill.classList.add('elo-gain');
+      } else if (s.delta < 0) {
+        dom.gameoverEloPill.classList.add('elo-loss');
+      } else {
+        dom.gameoverEloPill.classList.add('elo-neutral');
+      }
+    } else {
+      dom.gameoverEloPill.classList.add('hidden');
+      dom.gameoverEloPill.classList.remove('elo-gain', 'elo-loss', 'elo-neutral');
+    }
+  }
+
+  if (dom.btnGameoverNew) {
+    dom.btnGameoverNew.textContent = state.isRanked ? 'Find Next Ranked Match' : 'New Match';
+  }
+
   if (!dom.btnGameoverRematch) return;
   const canRematch = Boolean(state.isMultiplayer && state.gameOver && state.p2pConnected);
   dom.btnGameoverRematch.classList.toggle('hidden', !canRematch);
@@ -2468,10 +3370,10 @@ function showGameOverModal() {
    ========================================================================== */
 
 async function launchGameReview() {
-  // Fair-play guard: during an active 1v1 multiplayer match, wait until match concludes
-  if (state.isMultiplayer && state.matchActive && !state.gameOver) {
+  // Fair-play guard: during an active online match (Ranked or 1v1 Friend), wait until match concludes
+  if (isOnlineHumanMatch() && state.matchActive && !state.gameOver) {
     showTemporaryP2PInfoAlert(
-      'Finish the live 1v1 match first to unlock Coach Levy Game Review!'
+      'Finish the live match first to unlock Coach Levy Game Review!'
     );
     return;
   }
@@ -2508,11 +3410,14 @@ async function launchGameReview() {
   }
 
   state.analysisRunning = true;
+  state.analysisPartialEvals = [];
   state.analysisResult = null;
+  const totalPositions = state.positions.length;
   dom.analysisProgressCard.classList.remove('hidden');
-  dom.analysisProgressFill.style.width = '2%';
+  dom.analysisProgressCard.classList.add('is-active');
+  dom.analysisProgressFill.style.width = '3%';
   dom.analysisProgressPct.textContent = '0%';
-  dom.analysisProgressText.textContent = `Evaluating position 1 of ${state.positions.length}...`;
+  dom.analysisProgressText.textContent = `Analyzing position 1 / ${totalPositions} (Cloud / Stockfish)...`;
   dom.accWhiteVal.textContent = '...';
   dom.accBlackVal.textContent = '...';
   renderAll();
@@ -2523,17 +3428,37 @@ async function launchGameReview() {
       moves: state.moveRecords,
       uciToSanHelper: convertUciToSan,
       sacrificeEvaluator: evaluateMoveSacrifice,
-      onProgress({ current, total, percent }) {
-        dom.analysisProgressFill.style.width = `${percent}%`;
+      onProgress({
+        current,
+        total,
+        percent,
+        source,
+        depth,
+        partialPositionEvals
+      }) {
+        const engineLabel =
+          source === 'cloud'
+            ? `Cloud d${depth || 40}`
+            : source === 'stockfish'
+              ? `Stockfish d${depth || 15}`
+              : 'Cloud / Stockfish';
+        dom.analysisProgressFill.style.width = `${Math.max(3, percent)}%`;
         dom.analysisProgressPct.textContent = `${percent}%`;
-        dom.analysisProgressText.textContent = `Stockfish analyzing move ${Math.min(
+        dom.analysisProgressText.textContent = `Analyzing position ${Math.min(
           current,
           total
-        )} / ${total}...`;
+        )} / ${total} (${engineLabel})...`;
+
+        if (Array.isArray(partialPositionEvals) && partialPositionEvals.length >= 2) {
+          state.analysisPartialEvals = partialPositionEvals;
+          renderAdvantageGraph(partialPositionEvals, total);
+        }
       }
     });
 
     state.analysisRunning = false;
+    state.analysisPartialEvals = [];
+    dom.analysisProgressCard.classList.remove('is-active');
     dom.analysisProgressCard.classList.add('hidden');
 
     if (!result || result.aborted) return;
@@ -2548,6 +3473,7 @@ async function launchGameReview() {
   } catch (err) {
     console.error('Post-game analysis error:', err);
     state.analysisRunning = false;
+    dom.analysisProgressCard.classList.remove('is-active');
     dom.analysisProgressText.textContent = 'Analysis failed — please check network/Stockfish.';
   }
 }
@@ -2557,13 +3483,23 @@ function loadSampleOperaGame() {
   if (state.p2pConnected || state.p2pHostingWaiting || state.p2pCreatingRoom || state.p2pJoining) {
     teardownP2PSession({ notifyPeer: true });
   }
+  if (ranked && state.rankedSearching) {
+    handleCancelRankedQueue();
+  }
+  if (ranked && state.isRanked) {
+    ranked.leaveActiveMatchChannel();
+  }
+  state.isRanked = false;
+  state.rankedMatchId = null;
+  state.rankedEloSummary = null;
   state.p2pAlert = null;
   resetBoardState({
     playerColor: 'w',
     level: 8,
     seconds: 0,
     startActive: false,
-    isMultiplayer: false
+    isMultiplayer: false,
+    isRanked: false
   });
   state.isSampleGame = true;
 
@@ -3057,7 +3993,7 @@ function renderBoardArrows() {
         shaftHalf: 7
       });
 
-      // 2) Best engine alternative arrow
+      // 2) Best engine alternative suggestion arrow
       arrows.push({
         from: bestFromTo.slice(0, 2),
         to: bestFromTo.slice(2, 4),
@@ -3065,21 +4001,50 @@ function renderBoardArrows() {
         opacity: 0.9,
         shaftHalf: 9
       });
-    } else if (clsKey === 'brilliant' || clsKey === 'great') {
+    } else if (clsKey === 'good' && bestFromTo && bestFromTo !== playedFromTo) {
+      // 1) Subtle played Good move arrow
       arrows.push({
         from: mv.from,
         to: mv.to,
-        color: clsKey === 'brilliant' ? '#06b6d4' : '#a855f7',
-        opacity: 0.88,
-        shaftHalf: 9
+        color: '#84cc16',
+        opacity: 0.58,
+        shaftHalf: 6.5
       });
-    } else if (bestFromTo) {
-      // Best / Good / Book -> show best engine move in green
+
+      // 2) Best engine suggestion arrow
       arrows.push({
         from: bestFromTo.slice(0, 2),
         to: bestFromTo.slice(2, 4),
         color: '#22c55e',
-        opacity: 0.84,
+        opacity: 0.88,
+        shaftHalf: 8.5
+      });
+    } else if (clsKey === 'brilliant' || clsKey === 'great') {
+      const accentColor =
+        getComputedStyle(document.body).getPropertyValue('--purple-500').trim() || '#a855f7';
+      arrows.push({
+        from: mv.from,
+        to: mv.to,
+        color: clsKey === 'brilliant' ? '#06b6d4' : accentColor,
+        opacity: 0.9,
+        shaftHalf: 9
+      });
+      if (bestFromTo && bestFromTo !== playedFromTo) {
+        arrows.push({
+          from: bestFromTo.slice(0, 2),
+          to: bestFromTo.slice(2, 4),
+          color: '#22c55e',
+          opacity: 0.8,
+          shaftHalf: 7.5
+        });
+      }
+    } else if (bestFromTo) {
+      // Best / Book (or exact best played) -> show best engine suggestion arrow in green
+      arrows.push({
+        from: bestFromTo.slice(0, 2),
+        to: bestFromTo.slice(2, 4),
+        color: '#22c55e',
+        opacity: 0.86,
         shaftHalf: 8.5
       });
     }
@@ -3557,18 +4522,129 @@ function onWindowPointerUp(e) {
    UI Rendering Functions (Eval Bar, Player Cards, Clocks, Sidebar Panels)
    ========================================================================== */
 
+function renderAccountControls() {
+  const verified = Boolean(state.authVerified && state.authProfile);
+  if (dom.btnOpenAuth) {
+    dom.btnOpenAuth.classList.toggle('hidden', verified);
+  }
+  if (dom.btnOpenProfile) {
+    dom.btnOpenProfile.classList.toggle('hidden', !verified);
+  }
+  if (verified && state.authProfile) {
+    const prof = state.authProfile;
+    const eloVal =
+      typeof getProfileEloForCategory === 'function'
+        ? getProfileEloForCategory(prof, state.rankedCategory)
+        : prof.elo_rapid ?? 1000;
+    if (dom.topbarProfileAvatar) {
+      dom.topbarProfileAvatar.textContent = getAvatarInitialsForName(prof.username);
+    }
+    if (dom.topbarProfileName) {
+      dom.topbarProfileName.textContent = prof.username;
+    }
+    if (dom.topbarProfileElo) {
+      dom.topbarProfileElo.textContent = String(eloVal);
+    }
+  }
+  if (dom.guestNicknameGroup) {
+    const hideGuestNickname = state.setupMode === 'ranked' && verified;
+    dom.guestNicknameGroup.classList.toggle('hidden', hideGuestNickname);
+  }
+}
+
+function renderRankedLobby() {
+  if (!dom.setupRankedControls) return;
+
+  const errMsg = state.rankedLobbyErrorMsg || '';
+  if (dom.rankedLobbyError) {
+    dom.rankedLobbyError.textContent = errMsg;
+    dom.rankedLobbyError.classList.toggle('hidden', !errMsg);
+  }
+  if (dom.rankedSchemaHint) {
+    dom.rankedSchemaHint.classList.toggle('hidden', !state.rankedMissingSchema);
+  }
+
+  const verified = Boolean(state.authVerified && state.authProfile);
+  if (dom.rankedAuthGateCard) {
+    dom.rankedAuthGateCard.classList.toggle('hidden', verified);
+  }
+  if (dom.rankedVerifiedLobby) {
+    dom.rankedVerifiedLobby.classList.toggle('hidden', !verified);
+  }
+
+  if (verified && state.authProfile) {
+    const prof = state.authProfile;
+    const tc =
+      typeof getRankedTimeControl === 'function'
+        ? getRankedTimeControl(state.rankedTimeCode)
+        : { code: '10+0', category: 'rapid', label: 'Rapid 10+0' };
+    const eloVal =
+      typeof getProfileEloForCategory === 'function'
+        ? getProfileEloForCategory(prof, tc.category)
+        : prof.elo_rapid ?? 1000;
+    const catTitle = tc.category.charAt(0).toUpperCase() + tc.category.slice(1);
+
+    if (dom.rankedSummaryCatLabel) {
+      dom.rankedSummaryCatLabel.textContent = `${catTitle} Rating`;
+    }
+    if (dom.rankedCurrentElo) {
+      dom.rankedCurrentElo.textContent = String(eloVal);
+    }
+    if (dom.rankedSummaryUsername) {
+      dom.rankedSummaryUsername.textContent = prof.username;
+    }
+    if (dom.rankedSummaryWld) {
+      dom.rankedSummaryWld.textContent = `${prof.wins}W • ${prof.losses}L • ${prof.draws}D`;
+    }
+
+    if (dom.rankedSearchingCard) {
+      dom.rankedSearchingCard.classList.toggle('hidden', !state.rankedSearching);
+    }
+    if (dom.rankedConfigurationCard) {
+      dom.rankedConfigurationCard.classList.toggle('hidden', state.rankedSearching);
+    }
+
+    if (state.rankedSearching && dom.rankedSearchMeta) {
+      const bounds =
+        typeof computeEloBounds === 'function'
+          ? computeEloBounds(eloVal, state.rankedRange)
+          : { minElo: 0, maxElo: 9999 };
+      const rangeText =
+        state.rankedRange === 'any'
+          ? 'Any ELO'
+          : `${bounds.minElo}–${bounds.maxElo} ELO (±${state.rankedRange})`;
+      dom.rankedSearchMeta.textContent = `${tc.label} • Target: ${rangeText} • Your ELO: ${eloVal}`;
+    }
+  }
+}
+
 function renderTopbarModeTabs() {
+  const isAi = state.setupMode === 'ai';
+  const isRanked = state.setupMode === 'ranked';
   const isP2p = state.setupMode === 'p2p';
-  dom.modeTabAi.classList.toggle('active', !isP2p);
-  dom.modeTabAi.setAttribute('aria-selected', String(!isP2p));
+
+  dom.modeTabAi.classList.toggle('active', isAi);
+  dom.modeTabAi.setAttribute('aria-selected', String(isAi));
+  if (dom.modeTabRanked) {
+    dom.modeTabRanked.classList.toggle('active', isRanked);
+    dom.modeTabRanked.setAttribute('aria-selected', String(isRanked));
+  }
   dom.modeTabP2p.classList.toggle('active', isP2p);
   dom.modeTabP2p.setAttribute('aria-selected', String(isP2p));
+
+  const showRankedDot = Boolean(state.rankedSearching || (state.isRanked && state.matchActive));
+  if (dom.rankedLiveDot) {
+    dom.rankedLiveDot.classList.toggle('hidden', !showRankedDot);
+  }
 
   const showLiveDot = Boolean(state.p2pConnected || state.p2pHostingWaiting);
   dom.p2pLiveDot.classList.toggle('hidden', !showLiveDot);
 
-  dom.setupAiControls.classList.toggle('hidden', isP2p);
-  dom.setupAiFooter.classList.toggle('hidden', isP2p);
+  dom.setupAiControls.classList.toggle('hidden', !isAi);
+  dom.setupAiFooter.classList.toggle('hidden', !isAi);
+  if (dom.setupRankedControls) {
+    dom.setupRankedControls.classList.toggle('hidden', !isRanked);
+  }
   dom.setupP2pControls.classList.toggle('hidden', !isP2p);
 }
 
@@ -3642,7 +4718,7 @@ function renderEvalBar() {
   const isFlipped = state.orientation === 'b';
   dom.evalBar.classList.toggle('flipped', isFlipped);
 
-  const fairPlayLockEval = state.isMultiplayer && state.matchActive && !state.gameOver;
+  const fairPlayLockEval = isOnlineHumanMatch() && state.matchActive && !state.gameOver;
   let showActive = false;
   let whitePercent = 50;
   let label = '0.0';
@@ -3697,6 +4773,9 @@ function renderPlayerCards() {
   const showFriendOpponent =
     state.isMultiplayer ||
     (!state.matchActive && state.moveRecords.length === 0 && state.setupMode === 'p2p');
+  const showRankedOpponent =
+    state.isRanked ||
+    (!state.matchActive && state.moveRecords.length === 0 && state.setupMode === 'ranked');
 
   const describeSide = (color) => {
     if (state.isSampleGame) {
@@ -3720,8 +4799,41 @@ function renderPlayerCards() {
     }
 
     const isOpponent = color !== state.playerColor;
+    const sideLabel = color === 'w' ? 'White' : 'Black';
+
+    if (isOpponent && showRankedOpponent) {
+      if (state.isRanked && (state.matchActive || state.moveRecords.length > 0 || state.gameOver)) {
+        const oppNick = getOpponentNickname();
+        return {
+          avatar: getAvatarInitialsForName(oppNick),
+          avatarClass: 'avatar-friend',
+          isAi: false,
+          name: oppNick,
+          badge: `${sideLabel} • ${state.rankedOpponentElo} ELO`,
+          subtle: false
+        };
+      }
+      if (state.rankedSearching) {
+        return {
+          avatar: 'RK',
+          avatarClass: 'avatar-friend',
+          isAi: false,
+          name: 'Searching Opponent...',
+          badge: state.rankedRange === 'any' ? 'Any ELO' : `±${state.rankedRange} ELO`,
+          subtle: false
+        };
+      }
+      return {
+        avatar: 'RK',
+        avatarClass: 'avatar-friend',
+        isAi: false,
+        name: 'Ranked Opponent',
+        badge: state.rankedRange === 'any' ? 'Any ELO' : `±${state.rankedRange} ELO`,
+        subtle: false
+      };
+    }
+
     if (isOpponent && showFriendOpponent) {
-      const sideLabel = color === 'w' ? 'White' : 'Black';
       if (state.p2pConnected || (state.isMultiplayer && (state.moveRecords.length > 0 || state.gameOver))) {
         const oppNick = getOpponentNickname();
         return {
@@ -3764,13 +4876,27 @@ function renderPlayerCards() {
       };
     }
 
+    let localBadge = sideLabel;
+    let localSubtle = true;
+    if (state.isRanked) {
+      localBadge = `${sideLabel} • ${state.rankedMyElo} ELO`;
+      localSubtle = false;
+    } else if (state.setupMode === 'ranked' && state.authVerified && state.authProfile) {
+      const catElo =
+        typeof getProfileEloForCategory === 'function'
+          ? getProfileEloForCategory(state.authProfile, state.rankedCategory)
+          : state.authProfile.elo_rapid ?? 1000;
+      localBadge = `${sideLabel} • ${catElo} ELO`;
+      localSubtle = false;
+    }
+
     return {
       avatar: getPlayerAvatarInitials(),
       avatarClass: 'avatar-human',
       isAi: false,
       name: getPlayerNickname(),
-      badge: color === 'w' ? 'White' : 'Black',
-      subtle: true
+      badge: localBadge,
+      subtle: localSubtle
     };
   };
 
@@ -3854,7 +4980,7 @@ function renderLiveHeader() {
     dom.liveTurnBadge.textContent = state.gameOver.subtitle;
   } else if (state.aiThinking) {
     dom.liveTurnBadge.textContent = 'Stockfish is calculating...';
-  } else if (state.isMultiplayer && state.matchActive) {
+  } else if (isOnlineHumanMatch() && state.matchActive) {
     const isMyTurn = state.chess.turn() === state.playerColor;
     const turnColorLabel = state.chess.turn() === 'w' ? 'White' : 'Black';
     dom.liveTurnBadge.textContent = isMyTurn
@@ -3865,8 +4991,8 @@ function renderLiveHeader() {
       state.chess.turn() === 'w' ? 'White to move' : 'Black to move';
   }
 
-  // Fair-play guard: disable live engine evaluation toggle during active 1v1 match
-  const fairPlayLockEval = Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+  // Fair-play guard: disable live engine evaluation toggle during active online match
+  const fairPlayLockEval = Boolean(isOnlineHumanMatch() && state.matchActive && !state.gameOver);
   dom.chkLiveEval.disabled = fairPlayLockEval;
 
   // Multi-premove queued banner
@@ -3888,13 +5014,14 @@ function renderLiveHeader() {
 
   dom.btnAnalyzeLive.disabled =
     state.moveRecords.length === 0 ||
-    Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+    Boolean(isOnlineHumanMatch() && state.matchActive && !state.gameOver);
 
-  // 1v1 Multiplayer live controls: Offer Draw, Rematch, Resign
-  const showOfferDraw = Boolean(state.isMultiplayer && state.matchActive && !state.gameOver);
+  // Online Match live controls (Ranked & 1v1 Friend): Offer Draw, Rematch (P2P), Resign
+  const showOfferDraw = Boolean(isOnlineHumanMatch() && state.matchActive && !state.gameOver);
   dom.btnOfferDraw.classList.toggle('hidden', !showOfferDraw);
   if (showOfferDraw) {
-    dom.btnOfferDraw.disabled = !state.p2pConnected || state.drawOfferSent;
+    const channelReady = state.isRanked ? Boolean(state.rankedMatchId) : state.p2pConnected;
+    dom.btnOfferDraw.disabled = !channelReady || state.drawOfferSent;
     dom.btnOfferDraw.textContent = state.drawOfferReceived
       ? 'Accept Draw'
       : state.drawOfferSent
@@ -3999,30 +5126,44 @@ function renderAnalysisPanel() {
       : `${oppName} vs. ${nick}`;
 
   if (!state.analysisResult) {
-    // Still analyzing
+    // Still running deep hybrid Cloud + MultiPV Stockfish analysis
+    dom.analysisProgressCard.classList.toggle('hidden', !state.analysisRunning);
     const op = detectOpening(state.moveRecords.map((m) => m.san));
     dom.reviewOpeningName.textContent = op
       ? `${matchHeaderPrefix} • ${op}`
-      : `${matchHeaderPrefix} • Analyzing...`;
-    dom.coachTitle.textContent = 'Running Stockfish Game Review...';
+      : `${matchHeaderPrefix} • Hybrid Deep Analysis...`;
+    dom.coachTitle.textContent = 'Running Hybrid Cloud + MultiPV Review...';
     dom.coachDetail.textContent =
-      'Coach Levy is reviewing every move with Stockfish in the background...';
+      'Coach Levy is querying Lichess Cloud Eval & Deep MultiPV Stockfish (d15)...';
     dom.coachEvalTag.textContent = '...';
+    dom.coachSubhint.textContent = '';
+    dom.coachSubhint.classList.add('hidden');
     dom.clsBreakdown.innerHTML = '';
     dom.analysisMovesList.innerHTML = '';
-    dom.advantageSvg.innerHTML = '';
+    if (state.analysisPartialEvals && state.analysisPartialEvals.length >= 2) {
+      renderAdvantageGraph(state.analysisPartialEvals, state.positions.length);
+    } else {
+      dom.advantageSvg.innerHTML = '';
+    }
     return;
   }
 
+  dom.analysisProgressCard.classList.add('hidden');
   const res = state.analysisResult;
   dom.accWhiteVal.textContent = `${res.accuracy.w.toFixed(1)}%`;
   dom.accBlackVal.textContent = `${res.accuracy.b.toFixed(1)}%`;
+
+  const stats = res.engineStats;
+  const engineTag =
+    stats && stats.cloudPositions > 0
+      ? `Cloud (${stats.cloudPositions}) + Stockfish d15`
+      : 'Stockfish MultiPV d15';
   dom.reviewOpeningName.textContent = res.openingName
-    ? `${matchHeaderPrefix} • ${res.openingName}`
-    : `${matchHeaderPrefix} • Game Review`;
+    ? `${matchHeaderPrefix} • ${res.openingName} • ${engineTag}`
+    : `${matchHeaderPrefix} • ${engineTag}`;
 
   renderClassificationBreakdown(res.summary);
-  renderAdvantageGraph(res.positionEvals);
+  renderAdvantageGraph(res.positionEvals, res.positionEvals.length);
   renderCoachInsight(res);
   renderAnnotatedMoveHistory(res.moves);
 }
@@ -4057,26 +5198,29 @@ function renderClassificationBreakdown(summary) {
   }
 }
 
-function renderAdvantageGraph(posEvals) {
+function renderAdvantageGraph(posEvals, totalCount = null) {
   const W = 360;
   const H = 76;
   const midY = H / 2;
   const n = posEvals.length;
   if (n === 0) return;
 
-  const xAt = (i) => (n === 1 ? W / 2 : (i / (n - 1)) * W);
+  const spanCount = Math.max(n, Number(totalCount) || n);
+  const xAt = (i) => (spanCount === 1 ? W / 2 : (i / (spanCount - 1)) * W);
   const yAt = (i) => {
     const wp = posEvals[i].whiteWinProb;
     return Math.max(4, Math.min(H - 4, H - 4 - wp * (H - 8)));
   };
 
+  const endX = xAt(n - 1).toFixed(1);
   const linePts = posEvals.map((_, i) => `${xAt(i).toFixed(1)},${yAt(i).toFixed(1)}`).join(' ');
-  const areaWhitePts = `0,${midY} ${linePts} ${W},${midY}`;
-  const areaBlackPts = `0,${midY} ${linePts} ${W},${midY}`;
+  const areaWhitePts = `0,${midY} ${linePts} ${endX},${midY}`;
+  const areaBlackPts = `0,${midY} ${linePts} ${endX},${midY}`;
 
-  const curX = xAt(state.viewPly).toFixed(1);
-  const curY = yAt(state.viewPly).toFixed(1);
-  const curEval = posEvals[state.viewPly];
+  const clampedPly = Math.max(0, Math.min(n - 1, state.viewPly));
+  const curX = xAt(clampedPly).toFixed(1);
+  const curY = yAt(clampedPly).toFixed(1);
+  const curEval = posEvals[clampedPly];
   dom.graphEvalReadout.textContent = curEval ? curEval.evalLabel : '0.0';
 
   dom.advantageSvg.innerHTML = `
@@ -4151,17 +5295,36 @@ function renderCoachInsight(res) {
   dom.coachEvalTag.textContent = mv.evalAfter.evalLabel;
   dom.coachDetail.textContent = mv.coachLine || `${movePrefix} (${cls.label})`;
 
-  // Helpful engine sub-context (best engine move & eval swing)
+  // Helpful engine sub-context (MultiPV best/2nd-best move, eval swing & Cloud/Stockfish depth)
+  const srcTag =
+    mv.evalBefore?.source === 'cloud'
+      ? `Cloud d${mv.evalBefore.depth}`
+      : mv.evalBefore?.source === 'stockfish'
+        ? `Stockfish d${mv.evalBefore.depth}`
+        : '';
+
   let subhint = '';
   if (cls.key === 'inaccuracy' || cls.key === 'mistake' || cls.key === 'blunder') {
     const bestHint = mv.bestMoveSan ? `Best move: ${mv.bestMoveSan}` : '';
     subhint = `${bestHint}${bestHint ? ' • ' : ''}Eval: ${mv.evalBefore.evalLabel} → ${
       mv.evalAfter.evalLabel
+    }${srcTag ? ` • ${srcTag}` : ''}`;
+  } else if (cls.key === 'great' && mv.secondBestMoveSan && mv.secondBestEvalLabel) {
+    subhint = `Only good move! Next best (${mv.secondBestMoveSan}) → ${mv.secondBestEvalLabel}${
+      srcTag ? ` • ${srcTag}` : ''
     }`;
-  } else if (cls.key === 'book' && res.openingName) {
-    subhint = `Opening Theory • ${res.openingName}`;
+  } else if (cls.key === 'brilliant') {
+    subhint = `True material sacrifice${srcTag ? ` • ${srcTag}` : ''}`;
+  } else if (cls.key === 'book') {
+    const bookSrc =
+      mv.evalAfter?.source === 'cloud' ? `Cloud d${mv.evalAfter.depth}` : srcTag;
+    subhint = `Opening Theory${res.openingName ? ` • ${res.openingName}` : ''}${
+      bookSrc ? ` • ${bookSrc}` : ''
+    }`;
   } else if (cls.key === 'good' && mv.bestMoveSan && mv.bestMoveSan !== mv.san) {
-    subhint = `Stockfish's sharpest option: ${mv.bestMoveSan}`;
+    subhint = `Best engine option: ${mv.bestMoveSan}${srcTag ? ` • ${srcTag}` : ''}`;
+  } else if (cls.key === 'best' && srcTag) {
+    subhint = `Engine #1 choice • ${srcTag}`;
   }
 
   dom.coachSubhint.textContent = subhint;
@@ -4376,13 +5539,121 @@ function updateMuteUi() {
 }
 
 function bindUiControls() {
-  // Top Navigation Bar Mode Tabs (Play vs Stockfish / Play with Friend)
+  // Top Navigation Bar Mode Tabs (Play vs Stockfish / Play Ranked / Play with Friend)
   dom.modeTabAi.addEventListener('click', () =>
     switchSetupMode('ai', { openSetupTab: true })
   );
+  if (dom.modeTabRanked) {
+    dom.modeTabRanked.addEventListener('click', () =>
+      switchSetupMode('ranked', { openSetupTab: true })
+    );
+  }
   dom.modeTabP2p.addEventListener('click', () =>
     switchSetupMode('p2p', { openSetupTab: true })
   );
+
+  // Supabase Account & Auth / Profile Modal controls
+  if (dom.btnOpenAuth) {
+    dom.btnOpenAuth.addEventListener('click', () => openAuthModal('signin'));
+  }
+  if (dom.btnOpenProfile) {
+    dom.btnOpenProfile.addEventListener('click', openProfileModal);
+  }
+  if (dom.btnRankedOpenAuth) {
+    dom.btnRankedOpenAuth.addEventListener('click', () => openAuthModal('signup'));
+  }
+  if (dom.btnCloseAuthModal) {
+    dom.btnCloseAuthModal.addEventListener('click', closeAuthModal);
+  }
+  if (dom.authModal) {
+    dom.authModal.addEventListener('click', (e) => {
+      if (e.target === dom.authModal) closeAuthModal();
+    });
+  }
+  if (dom.authTabSignin) {
+    dom.authTabSignin.addEventListener('click', () => {
+      state.authModalMode = 'signin';
+      clearAuthFeedback();
+      syncAuthModalModeUi();
+    });
+  }
+  if (dom.authTabSignup) {
+    dom.authTabSignup.addEventListener('click', () => {
+      state.authModalMode = 'signup';
+      clearAuthFeedback();
+      syncAuthModalModeUi();
+    });
+  }
+  if (dom.authForm) {
+    dom.authForm.addEventListener('submit', handleAuthFormSubmit);
+  }
+  if (dom.btnResendVerification) {
+    dom.btnResendVerification.addEventListener('click', handleResendVerificationClick);
+  }
+  if (dom.btnBackToSignin) {
+    dom.btnBackToSignin.addEventListener('click', () => openAuthModal('signin'));
+  }
+
+  if (dom.btnCloseProfileModal) {
+    dom.btnCloseProfileModal.addEventListener('click', closeProfileModal);
+  }
+  if (dom.profileModal) {
+    dom.profileModal.addEventListener('click', (e) => {
+      if (e.target === dom.profileModal) closeProfileModal();
+    });
+  }
+  if (dom.btnRefreshProfile) {
+    dom.btnRefreshProfile.addEventListener('click', async () => {
+      if (!ranked) return;
+      dom.btnRefreshProfile.disabled = true;
+      try {
+        await ranked.refreshProfile();
+        renderProfileModal();
+        renderAccountControls();
+        renderRankedLobby();
+      } finally {
+        dom.btnRefreshProfile.disabled = false;
+      }
+    });
+  }
+  if (dom.btnSignOut) {
+    dom.btnSignOut.addEventListener('click', handleSignOutClick);
+  }
+
+  // Ranked ELO Matchmaking & Top-15 Leaderboard Controls
+  if (dom.rankedTimeSelector) {
+    dom.rankedTimeSelector.addEventListener('click', (e) => {
+      const btn = e.target.closest('.time-option');
+      if (!btn || !btn.dataset.tc) return;
+      selectRankedTimeControl(btn.dataset.tc);
+    });
+  }
+  if (dom.rankedRangeSelector) {
+    dom.rankedRangeSelector.addEventListener('click', (e) => {
+      const btn = e.target.closest('.range-option');
+      if (!btn || !btn.dataset.range) return;
+      selectRankedRange(btn.dataset.range);
+    });
+  }
+  if (dom.btnFindRankedMatch) {
+    dom.btnFindRankedMatch.addEventListener('click', handleFindRankedMatch);
+  }
+  if (dom.btnCancelRankedQueue) {
+    dom.btnCancelRankedQueue.addEventListener('click', handleCancelRankedQueue);
+  }
+  if (dom.btnCopySqlSchema) {
+    dom.btnCopySqlSchema.addEventListener('click', handleCopySqlSchema);
+  }
+  if (dom.leaderboardCatTabs) {
+    dom.leaderboardCatTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('.lb-cat-btn');
+      if (!btn || !btn.dataset.lbCat) return;
+      refreshLeaderboard(btn.dataset.lbCat);
+    });
+  }
+  if (dom.btnRefreshLeaderboard) {
+    dom.btnRefreshLeaderboard.addEventListener('click', () => refreshLeaderboard());
+  }
 
   // Topbar Theme Popover switcher
   dom.btnTheme.addEventListener('click', (e) => {
@@ -4515,7 +5786,7 @@ function bindUiControls() {
   dom.tabBtnSetup.addEventListener('click', () => switchTab('setup'));
   dom.tabBtnPlay.addEventListener('click', () => switchTab('play'));
   dom.tabBtnAnalysis.addEventListener('click', () => {
-    if (state.isMultiplayer && state.matchActive && !state.gameOver) {
+    if (isOnlineHumanMatch() && state.matchActive && !state.gameOver) {
       launchGameReview();
       return;
     }
@@ -4580,13 +5851,17 @@ function bindUiControls() {
   dom.btnGameoverRematch.addEventListener('click', handleRematchClick);
   dom.btnGameoverNew.addEventListener('click', () => {
     dom.gameoverOverlay.classList.add('hidden');
-    switchTab('setup');
+    if (state.isRanked) {
+      switchSetupMode('ranked', { openSetupTab: true });
+    } else {
+      switchTab('setup');
+    }
   });
 
   // Live Match actions
   dom.chkLiveEval.addEventListener('change', () => {
     state.showLiveEval = dom.chkLiveEval.checked;
-    if (state.showLiveEval && !(state.isMultiplayer && state.matchActive && !state.gameOver)) {
+    if (state.showLiveEval && !(isOnlineHumanMatch() && state.matchActive && !state.gameOver)) {
       updateOptionalLiveEval();
     }
     renderEvalBar();
@@ -4611,6 +5886,9 @@ function bindUiControls() {
       multiplayer.send({ type: 'LEAVE' });
     }
     multiplayer.disconnect({ silent: true });
+    if (ranked && state.rankedSearching) {
+      ranked.cancelMatchmaking({ silent: true });
+    }
   });
 
   // Game Review navigation & Advantage Graph scrubbing
@@ -4644,6 +5922,17 @@ function bindUiControls() {
 
   // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (dom.authModal && !dom.authModal.classList.contains('hidden')) {
+        closeAuthModal();
+        return;
+      }
+      if (dom.profileModal && !dom.profileModal.classList.contains('hidden')) {
+        closeProfileModal();
+        return;
+      }
+    }
+
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -4691,6 +5980,9 @@ function bindUiControls() {
 
 function renderAll() {
   renderTopbarModeTabs();
+  renderAccountControls();
+  renderRankedLobby();
+  renderLeaderboard();
   renderP2PLobby();
   renderP2PAlertBar();
   renderBoard();
@@ -4723,6 +6015,13 @@ function initApp() {
   setupBoardInteractions();
   bindUiControls();
   renderAll();
+
+  // Initialize Supabase Auth & Ranked session listener (non-blocking)
+  if (ranked) {
+    ranked.init().catch((err) => {
+      console.warn('Supabase Ranked init warning:', err);
+    });
+  }
 
   // Warm up Stockfish Web Worker immediately in background
   engine.init().catch((err) => {
