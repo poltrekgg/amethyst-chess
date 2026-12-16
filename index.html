@@ -224,6 +224,19 @@
         <span><span class="tab-prefix-desktop">Play </span>with Friend</span>
         <span id="p2p-live-dot" class="p2p-live-dot hidden" aria-hidden="true"></span>
       </button>
+      <button
+        id="mode-tab-puzzles"
+        class="topbar-mode-tab"
+        type="button"
+        role="tab"
+        aria-selected="false"
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+        </svg>
+        <span>Puzzles</span>
+        <span id="puzzles-live-dot" class="p2p-live-dot hidden" aria-hidden="true"></span>
+      </button>
     </nav>
 
     <div class="topbar-actions">
@@ -241,9 +254,10 @@
         <span>Sign In<span class="btn-label-desktop"> / Register</span></span>
       </button>
 
-      <button id="btn-open-profile" class="account-profile-btn hidden" type="button" title="View Ranked Profile &amp; ELO Ratings">
+      <button id="btn-open-profile" class="account-profile-btn hidden" type="button" title="View Ranked Profile, Streak &amp; Achievements">
         <span id="topbar-profile-avatar" class="topbar-profile-avatar">PL</span>
         <span id="topbar-profile-name" class="topbar-profile-name">Player</span>
+        <span id="topbar-profile-streak" class="topbar-streak-pill hidden" title="Daily Activity Streak">&#128293; 0</span>
         <span id="topbar-profile-elo" class="topbar-profile-elo">1000</span>
       </button>
 
@@ -400,6 +414,55 @@
               <span>Thinking...</span>
             </span>
             <div id="clock-bottom" class="chess-clock">10:00</div>
+          </div>
+        </div>
+
+        <!-- Live ECO Opening Explorer Banner -->
+        <div id="opening-explorer-banner" class="opening-explorer-banner" role="status" aria-live="polite">
+          <div class="opening-explorer-left">
+            <span id="opening-eco-code" class="opening-eco-badge">ECO</span>
+            <span id="opening-eco-name" class="opening-eco-name">Starting Position</span>
+          </div>
+          <span
+            id="opening-shortcuts-hint"
+            class="opening-shortcuts-hint"
+            title="Shortcuts: ←/→ step moves, ↑/↓ start/end, F flip board"
+          >&#8592; &#8594; &#8593; &#8595; &middot; F</span>
+        </div>
+
+        <!-- Collapsible In-Game Quick Chat & Reactions Bar (Online Ranked & 1v1 Friend) -->
+        <div id="quick-chat-widget" class="quick-chat-widget hidden" aria-label="In-Game Quick Chat">
+          <button id="btn-chat-toggle" class="quick-chat-header" type="button" aria-expanded="false">
+            <span class="quick-chat-head-left">
+              <span class="quick-chat-icon" aria-hidden="true">&#128172;</span>
+              <span class="quick-chat-title">Quick Chat</span>
+              <span id="chat-unread-badge" class="chat-unread-badge hidden">0</span>
+              <span id="chat-toast-preview" class="chat-toast-preview hidden"></span>
+            </span>
+            <span id="chat-toggle-chevron" class="chat-toggle-chevron" aria-hidden="true">&#9662;</span>
+          </button>
+
+          <div id="quick-chat-body" class="quick-chat-body hidden">
+            <div id="chat-messages-list" class="chat-messages-list" role="log" aria-live="polite"></div>
+
+            <div id="quick-reactions-row" class="quick-reactions-row" role="group" aria-label="Quick Reactions">
+              <button type="button" class="quick-reaction-pill" data-reaction="Good luck!">Good luck!</button>
+              <button type="button" class="quick-reaction-pill" data-reaction="Nice move!">Nice move!</button>
+              <button type="button" class="quick-reaction-pill" data-reaction="Oops!">Oops!</button>
+              <button type="button" class="quick-reaction-pill" data-reaction="GG &#9823;&#65039;">GG &#9823;&#65039;</button>
+            </div>
+
+            <form id="chat-input-form" class="chat-input-form" autocomplete="off">
+              <input
+                id="chat-text-input"
+                class="chat-text-input"
+                type="text"
+                maxlength="120"
+                placeholder="Send a message... (max 120 chars)"
+                aria-label="Chat message"
+              />
+              <button id="btn-chat-send" class="btn-primary-glow chat-send-btn" type="submit">Send</button>
+            </form>
           </div>
         </div>
       </div>
@@ -799,6 +862,90 @@
             </div>
           </div>
 
+          <!-- Tactical Puzzles Section (Daily Puzzle & 3-Minute Puzzle Rush) -->
+          <div id="setup-puzzles-controls" class="setup-puzzles-controls hidden">
+            <!-- Sub-Mode Switcher: Daily Puzzle | Puzzle Rush -->
+            <div class="puzzle-mode-tabs" role="tablist" aria-label="Puzzle Modes">
+              <button id="puzzle-subtab-daily" class="puzzle-mode-tab active" type="button" role="tab" aria-selected="true">
+                &#128197; Daily Puzzle
+              </button>
+              <button id="puzzle-subtab-rush" class="puzzle-mode-tab" type="button" role="tab" aria-selected="false">
+                &#9889; Puzzle Rush (3m)
+              </button>
+            </div>
+
+            <!-- Player Puzzle Rating, High Score & Daily Streak Bar -->
+            <div class="p2p-lobby-card puzzle-stats-bar">
+              <div class="puzzle-stat-cell">
+                <span class="puzzle-stat-eyebrow">Puzzle ELO</span>
+                <strong id="puzzle-user-rating" class="puzzle-stat-num">1000</strong>
+              </div>
+              <div class="puzzle-stat-cell">
+                <span class="puzzle-stat-eyebrow">Rush Best</span>
+                <strong id="puzzle-rush-best" class="puzzle-stat-num">0</strong>
+              </div>
+              <div class="puzzle-stat-cell">
+                <span class="puzzle-stat-eyebrow">Streak</span>
+                <strong id="puzzle-user-streak" class="puzzle-stat-num puzzle-streak-val">&#128293; 0</strong>
+              </div>
+            </div>
+
+            <!-- View A: Daily Puzzle Card -->
+            <div id="puzzle-daily-card" class="p2p-lobby-card puzzle-play-card">
+              <div class="p2p-card-head">
+                <span id="puzzle-daily-title" class="p2p-card-title">Daily Puzzle</span>
+                <span id="puzzle-daily-rating-pill" class="elo-pill-highlight">1200 ELO</span>
+              </div>
+              <div class="puzzle-meta-row">
+                <span id="puzzle-daily-turn-badge" class="puzzle-turn-badge">White to move</span>
+                <span id="puzzle-daily-date" class="p2p-card-hint">UTC Today</span>
+              </div>
+              <div id="puzzle-daily-themes" class="puzzle-themes-row"></div>
+              <div id="puzzle-daily-feedback" class="puzzle-feedback-banner hidden" role="status" aria-live="polite"></div>
+
+              <div class="puzzle-action-row">
+                <button id="btn-puzzle-hint" class="btn-secondary" type="button">&#128161; Hint</button>
+                <button id="btn-puzzle-solution" class="btn-secondary" type="button">Show Solution</button>
+              </div>
+              <div class="puzzle-action-row">
+                <button id="btn-puzzle-retry" class="btn-secondary" type="button">&#8635; Retry</button>
+                <button id="btn-puzzle-next-random" class="btn-primary-glow" type="button">Next Tactic &rarr;</button>
+              </div>
+            </div>
+
+            <!-- View B: Puzzle Rush (3:00 / 3 Strikes) Card -->
+            <div id="puzzle-rush-card" class="p2p-lobby-card puzzle-play-card hidden">
+              <div class="rush-hud-grid">
+                <div class="rush-hud-box">
+                  <span class="puzzle-stat-eyebrow">Timer</span>
+                  <strong id="rush-timer-display" class="rush-timer-val">3:00</strong>
+                </div>
+                <div class="rush-hud-box">
+                  <span class="puzzle-stat-eyebrow">Score</span>
+                  <strong id="rush-score-display" class="rush-score-val">0</strong>
+                </div>
+                <div class="rush-hud-box">
+                  <span class="puzzle-stat-eyebrow">Lives</span>
+                  <strong id="rush-lives-display" class="rush-lives-val" aria-label="3 lives remaining">&#10084;&#65039;&#10084;&#65039;&#10084;&#65039;</strong>
+                </div>
+              </div>
+
+              <div class="puzzle-meta-row">
+                <span id="rush-turn-badge" class="puzzle-turn-badge">Ready for 3-Min Rush</span>
+                <span id="rush-current-rating" class="elo-pill-highlight">~820 ELO</span>
+              </div>
+              <div id="rush-feedback" class="puzzle-feedback-banner hidden" role="status" aria-live="polite"></div>
+              <div id="rush-history-strip" class="rush-history-strip" aria-label="Puzzle Rush Attempts"></div>
+
+              <button id="btn-rush-start" class="btn-primary-glow btn-block" type="button">
+                &#9889; Start 3-Minute Puzzle Rush
+              </button>
+              <button id="btn-rush-stop" class="btn-danger-outline btn-block hidden" type="button">
+                End Rush Run
+              </button>
+            </div>
+          </div>
+
           <!-- 5 Board & UI Color Themes -->
           <div class="setup-group">
             <div class="setup-label-row">
@@ -1138,7 +1285,10 @@
         <div class="profile-head-identity">
           <div id="profile-modal-avatar" class="profile-avatar-lg">PL</div>
           <div class="profile-head-copy">
-            <h2 id="profile-modal-username" class="global-modal-title">Player</h2>
+            <div class="profile-name-streak-row">
+              <h2 id="profile-modal-username" class="global-modal-title">Player</h2>
+              <span id="profile-modal-streak" class="profile-streak-badge">&#128293; 0</span>
+            </div>
             <span id="profile-modal-email" class="profile-verified-tag">Verified Ranked Account</span>
           </div>
         </div>
@@ -1177,6 +1327,53 @@
           <span class="profile-stat-label">Win Rate</span>
           <strong id="profile-stat-winrate" class="profile-stat-val">--%</strong>
         </div>
+      </div>
+
+      <div class="profile-puzzle-stats-row">
+        <div class="profile-elo-card">
+          <span class="profile-elo-cat">Puzzle ELO</span>
+          <strong id="profile-puzzle-rating" class="profile-elo-num">1000</strong>
+        </div>
+        <div class="profile-elo-card">
+          <span class="profile-elo-cat">Rush Best</span>
+          <strong id="profile-rush-best" class="profile-elo-num">0</strong>
+        </div>
+      </div>
+
+      <div class="profile-badges-section">
+        <div class="profile-badges-head">
+          <span class="setup-label">Achievements &amp; Badges</span>
+          <span id="profile-badges-count" class="p2p-card-hint">0 / 5</span>
+        </div>
+        <div id="profile-badges-grid" class="profile-badges-grid"></div>
+      </div>
+
+      <!-- ELO Progression Chart (Recent Ranked Matches) -->
+      <div class="profile-chart-section">
+        <div class="profile-badges-head">
+          <span class="setup-label">ELO Progression</span>
+          <span id="profile-elo-chart-meta" class="p2p-card-hint">Recent games</span>
+        </div>
+        <div class="profile-chart-box">
+          <svg
+            id="profile-elo-chart-svg"
+            class="profile-elo-chart-svg hidden"
+            viewBox="0 0 460 116"
+            preserveAspectRatio="none"
+            aria-label="ELO Progression Chart"
+          ></svg>
+          <p id="profile-elo-chart-empty" class="profile-chart-empty">Play ranked matches to chart your ELO progression.</p>
+        </div>
+      </div>
+
+      <!-- Recent Finished Games (Last 15) -->
+      <div class="profile-history-section">
+        <div class="profile-badges-head">
+          <span class="setup-label">Recent Matches (Last 15)</span>
+          <span id="profile-history-count" class="p2p-card-hint">0 games</span>
+        </div>
+        <div id="profile-history-status" class="leaderboard-status">Loading match history...</div>
+        <div id="profile-match-history-list" class="profile-match-history-list"></div>
       </div>
 
       <div class="profile-modal-actions">

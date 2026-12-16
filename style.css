@@ -741,6 +741,79 @@ body[data-theme='carbon'] .brand-logo {
   gap: 8px;
 }
 
+/* Live ECO Opening Explorer Banner (Below Board) */
+.opening-explorer-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  min-height: 34px;
+  min-width: 0;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.opening-explorer-banner.has-opening {
+  border-color: var(--accent-border);
+}
+
+.opening-explorer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.opening-eco-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--purple-subtle);
+  border: 1px solid var(--accent-border);
+  color: var(--purple-400);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.opening-eco-name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.opening-explorer-banner:not(.has-opening) .opening-eco-name {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.opening-shortcuts-hint {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.66rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+@media (max-width: 768px) {
+  .opening-shortcuts-hint {
+    display: none;
+  }
+}
+
 .player-card {
   width: var(--board-size);
   margin-left: 40px; /* aligns cleanly with board right of 28px eval bar + 12px gap */
@@ -4249,4 +4322,709 @@ body[data-theme='crimson'] .premove-banner button:hover {
   .analysis-moves-scroll {
     order: 8;
   }
+}
+
+/* ==========================================================================
+   Daily Puzzle, Puzzle Rush (3m / 3 Strikes), Daily Streak & Profile Badges
+   ========================================================================== */
+
+.topbar-streak-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.16);
+  border: 1px solid rgba(251, 146, 60, 0.45);
+  color: #fdba74;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.1;
+  flex-shrink: 0;
+}
+
+.profile-name-streak-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-streak-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.16);
+  border: 1px solid rgba(251, 146, 60, 0.45);
+  color: #fdba74;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.profile-puzzle-stats-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.profile-badges-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-badges-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.profile-badges-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.badge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-charcoal);
+  color: var(--text-muted);
+  opacity: 0.52;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.badge-chip.badge-unlocked {
+  opacity: 1;
+}
+
+.badge-chip.badge-unlocked.badge-tier-purple {
+  background: var(--purple-subtle);
+  border-color: var(--accent-border);
+  color: var(--purple-400);
+  box-shadow: 0 0 12px var(--purple-glow);
+}
+
+.badge-chip.badge-unlocked.badge-tier-gold {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(234, 179, 8, 0.14));
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);
+}
+
+/* Puzzles Sidebar Panel */
+.setup-puzzles-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.puzzle-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-charcoal);
+  border: 1px solid var(--border-subtle);
+}
+
+.puzzle-mode-tab {
+  min-height: 36px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.puzzle-mode-tab.active {
+  background: var(--purple-subtle);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.puzzle-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.puzzle-stat-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+
+.puzzle-stat-eyebrow {
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.puzzle-stat-num {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.puzzle-streak-val {
+  color: #fdba74;
+}
+
+.puzzle-play-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.puzzle-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.puzzle-turn-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.puzzle-themes-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.puzzle-theme-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--purple-subtle);
+  border: 1px solid var(--accent-border);
+  color: var(--purple-400);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.puzzle-feedback-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.puzzle-feedback-banner.is-success {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #86efac;
+}
+
+.puzzle-feedback-banner.is-error {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.puzzle-feedback-banner.is-hint {
+  background: var(--purple-subtle);
+  border-color: var(--accent-border);
+  color: var(--purple-400);
+}
+
+.puzzle-action-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.rush-hud-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.rush-hud-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-charcoal);
+  border: 1px solid var(--border-subtle);
+}
+
+.rush-timer-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 1.08rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.rush-timer-val.is-low {
+  color: #f87171;
+}
+
+.rush-score-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 1.08rem;
+  font-weight: 800;
+  color: #4ade80;
+}
+
+.rush-lives-val {
+  font-size: 0.92rem;
+  letter-spacing: 1px;
+  line-height: 1.3;
+}
+
+.rush-history-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 20px;
+}
+
+.rush-pill {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.66rem;
+  font-weight: 700;
+}
+
+.rush-pill.is-ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+.rush-pill.is-miss {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+/* Puzzle Hint Square Glow */
+.square.sq-puzzle-hint {
+  box-shadow: inset 0 0 0 3.5px #fbbf24, inset 0 0 18px rgba(251, 191, 36, 0.45);
+}
+
+@media (max-width: 768px) {
+  .topbar-mode-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    gap: 4px;
+  }
+
+  .topbar-mode-tab {
+    justify-content: center;
+    padding: 6px 6px;
+    font-size: 0.74rem;
+  }
+}
+
+/* ==========================================================================
+   Clickable Leaderboard Usernames, Profile ELO Chart & 15-Game Match History
+   ========================================================================== */
+
+.lb-username-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.15s ease;
+}
+
+.lb-username-btn:hover {
+  color: var(--purple-400);
+  text-decoration: underline;
+}
+
+.profile-modal-card {
+  width: min(94vw, 560px);
+  max-height: 90dvh;
+  overflow-y: auto;
+}
+
+.profile-chart-section,
+.profile-history-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.profile-chart-box {
+  border-radius: var(--radius-md);
+  background: var(--bg-charcoal);
+  border: 1px solid var(--border-subtle);
+  padding: 8px 10px;
+  min-height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.profile-elo-chart-svg {
+  width: 100%;
+  height: 112px;
+  display: block;
+}
+
+.profile-chart-empty {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  text-align: center;
+  margin: 0;
+}
+
+.profile-match-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 250px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.history-match-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-charcoal);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.history-match-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.history-outcome-pill {
+  min-width: 42px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-align: center;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.history-outcome-pill.is-win {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.42);
+}
+
+.history-outcome-pill.is-loss {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+}
+
+.history-outcome-pill.is-draw {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+}
+
+.history-match-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.history-match-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-match-sub {
+  font-size: 0.69rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-elo-delta {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.history-elo-delta.is-gain {
+  color: #4ade80;
+}
+
+.history-elo-delta.is-loss {
+  color: #f87171;
+}
+
+.history-match-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.history-mini-btn {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.history-mini-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--purple-subtle);
+}
+
+.history-mini-btn.btn-analyze-hist {
+  background: var(--purple-subtle);
+  border-color: var(--accent-border);
+  color: var(--purple-400);
+}
+
+/* ==========================================================================
+   Collapsible In-Game Quick Chat & Reactions Widget
+   ========================================================================== */
+
+.quick-chat-widget {
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+
+.quick-chat-widget.has-unread {
+  border-color: var(--accent-border);
+}
+
+.quick-chat-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+}
+
+.quick-chat-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.quick-chat-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.chat-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--purple-600);
+  color: var(--accent-on-primary);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.66rem;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.chat-toast-preview {
+  font-size: 0.72rem;
+  color: var(--purple-400);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.chat-toggle-chevron {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  transition: transform 0.18s ease;
+}
+
+.quick-chat-widget.is-open .chat-toggle-chevron {
+  transform: rotate(180deg);
+}
+
+.quick-chat-body {
+  border-top: 1px solid var(--border-subtle);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-messages-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.chat-empty-hint {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 4px 0;
+}
+
+.chat-msg-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.chat-msg-sender {
+  font-weight: 700;
+  color: var(--purple-400);
+  flex-shrink: 0;
+}
+
+.chat-msg-row.is-me .chat-msg-sender {
+  color: #4ade80;
+}
+
+.chat-msg-text {
+  color: var(--text-primary);
+}
+
+.quick-reactions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.quick-reaction-pill {
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--bg-charcoal);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.quick-reaction-pill:hover {
+  background: var(--purple-subtle);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.chat-input-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-charcoal);
+  color: var(--text-primary);
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+.chat-text-input:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+
+.chat-send-btn {
+  padding: 7px 12px;
+  min-height: 36px;
+  font-size: 0.78rem;
+  flex-shrink: 0;
 }

@@ -16,10 +16,21 @@ create table if not exists public.profiles (
   wins integer not null default 0,
   losses integer not null default 0,
   draws integer not null default 0,
+  puzzle_rating integer not null default 1000,
+  puzzle_rush_best integer not null default 0,
+  current_streak integer not null default 0,
+  last_active_date date,
+  badges jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint profiles_username_len check (char_length(username) between 2 and 24)
 );
+
+alter table public.profiles add column if not exists puzzle_rating integer not null default 1000;
+alter table public.profiles add column if not exists puzzle_rush_best integer not null default 0;
+alter table public.profiles add column if not exists current_streak integer not null default 0;
+alter table public.profiles add column if not exists last_active_date date;
+alter table public.profiles add column if not exists badges jsonb not null default '[]'::jsonb;
 
 create index if not exists idx_profiles_elo_bullet on public.profiles (elo_bullet desc);
 create index if not exists idx_profiles_elo_blitz  on public.profiles (elo_blitz desc);
@@ -145,9 +156,24 @@ create table if not exists public.matches (
   winner text,
   result_reason text,
   elo_delta integer,
+  white_elo_delta integer,
+  black_elo_delta integer,
+  eco_code text,
+  opening_name text,
+  pgn text,
+  white_accuracy numeric,
+  black_accuracy numeric,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.matches add column if not exists white_elo_delta integer;
+alter table public.matches add column if not exists black_elo_delta integer;
+alter table public.matches add column if not exists eco_code text;
+alter table public.matches add column if not exists opening_name text;
+alter table public.matches add column if not exists pgn text;
+alter table public.matches add column if not exists white_accuracy numeric;
+alter table public.matches add column if not exists black_accuracy numeric;
 
 create index if not exists idx_matches_players
   on public.matches (white_id, black_id, status);

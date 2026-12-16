@@ -259,21 +259,85 @@ export function formatEvalLabel(whiteCp, whiteMate = null) {
 }
 
 /**
- * Computes percentage fill [4..96] (or 0 / 100 for mate) for White's portion of the Eval Bar.
+ * Computes percentage fill [4..96] (or 0 / 100 for mate) for White's portion of the Eval Bar
+ * using the smooth logistic curve: 50 + 50 * (2 / (1 + exp(-0.004 * cp)) - 1).
  */
 export function evalToWhiteBarPercent(whiteCp, whiteMate = null) {
   if (whiteMate !== null && whiteMate !== undefined) {
     return whiteMate > 0 ? 100 : 0;
   }
-  const winProb = whiteWinProbability(whiteCp, null);
-  return Math.max(4, Math.min(96, winProb * 100));
+  const clamped = Math.max(-1500, Math.min(1500, whiteCp || 0));
+  const pct = 50 + 50 * (2 / (1 + Math.exp(-0.004 * clamped)) - 1);
+  return Math.max(4, Math.min(96, pct));
 }
 
 /**
- * Detects the best matching opening name for a sequence of SAN moves.
+ * Offline ECO Opening Explorer dictionary loaded from `data/eco_openings.json`.
+ * Keys are normalized space-separated SAN sequences; values are { eco, name }.
  */
-export function detectOpening(sanList) {
+let ecoOpeningsExactMap = new Map();
+let ecoOpeningsStrippedMap = new Map();
+let ecoMaxPlies = 16;
+
+function normalizeSanToken(san) {
+  return String(san || '').trim().replace(/[+#!?]+$/g, '');
+}
+
+/**
+ * Registers the offline ECO opening dictionary loaded from `data/eco_openings.json`.
+ */
+export function setEcoOpeningsMap(rawObj) {
+  const exact = new Map();
+  const stripped = new Map();
+  let maxP = 12;
+  if (rawObj && typeof rawObj === 'object') {
+    for (const [moveSeq, info] of Object.entries(rawObj)) {
+      if (!moveSeq || !info || typeof info.name !== 'string') continue;
+      const cleanKey = moveSeq.trim().replace(/\s+/g, ' ');
+      const tokens = cleanKey.split(' ');
+      if (tokens.length > maxP) maxP = tokens.length;
+      const entry = {
+        eco: typeof info.eco === 'string' ? info.eco.trim() : '',
+        name: info.name.trim(),
+        plies: tokens.length
+      };
+      exact.set(cleanKey, entry);
+      const strippedKey = tokens.map(normalizeSanToken).join(' ');
+      if (!stripped.has(strippedKey)) {
+        stripped.set(strippedKey, entry);
+      }
+    }
+  }
+  ecoOpeningsExactMap = exact;
+  ecoOpeningsStrippedMap = stripped;
+  ecoMaxPlies = Math.min(30, maxP);
+}
+
+/**
+ * Detects the deepest matching opening `{ eco, name, matchedPlies }` for a sequence of SAN moves,
+ * walking backwards from the current ply so the deepest matched ECO opening is retained after leaving book.
+ */
+export function detectOpeningWithEco(sanList) {
   if (!sanList || sanList.length === 0) return null;
+
+  if (ecoOpeningsExactMap.size > 0) {
+    const maxLen = Math.min(sanList.length, ecoMaxPlies);
+    for (let len = maxLen; len >= 1; len--) {
+      const slice = sanList.slice(0, len);
+      const exactKey = slice.join(' ');
+      const hit = ecoOpeningsExactMap.get(exactKey);
+      if (hit) {
+        return { eco: hit.eco, name: hit.name, matchedPlies: len };
+      }
+      const strippedKey = slice.map(normalizeSanToken).join(' ');
+      const strippedHit = ecoOpeningsStrippedMap.get(strippedKey);
+      if (strippedHit) {
+        return { eco: strippedHit.eco, name: strippedHit.name, matchedPlies: len };
+      }
+    }
+  }
+
+  // Synchronous fallback using built-in OPENING_BOOK before JSON finishes loading
   const joined = sanList.slice(0, 12).join(' ');
   let best = null;
   for (const entry of OPENING_BOOK) {
@@ -283,17 +347,33 @@ export function detectOpening(sanList) {
       }
     }
   }
-  return best ? best.name : null;
+  if (!best) return null;
+  return {
+    eco: '',
+    name: best.name,
+    matchedPlies: best.moves.split(' ').length
+  };
 }
 
 /**
- * Checks whether the exact prefix up to ply (1-based) is inside our Opening Book.
+ * Detects the best matching opening name for a sequence of SAN moves.
+ */
+export function detectOpening(sanList) {
+  const match = detectOpeningWithEco(sanList);
+  return match ? match.name : null;
+}
+
+/**
+ * Checks whether the exact prefix up to ply (1-based) is inside our Opening Book / ECO dataset.
  */
 function isPrefixInBook(sanListUpToPly) {
   if (!sanListUpToPly || sanListUpToPly.length === 0 || sanListUpToPly.length > 10) {
     return false;
   }
   const prefix = sanListUpToPly.join(' ');
+  if (ecoOpeningsExactMap.has(prefix)) return true;
+  const stripped = sanListUpToPly.map(normalizeSanToken).join(' ');
+  if (ecoOpeningsStrippedMap.has(stripped)) return true;
   return OPENING_BOOK.some(
     (entry) => entry.moves === prefix || entry.moves.startsWith(prefix + ' ')
   );
@@ -1265,7 +1345,9 @@ export class StockfishEngine {
 
     // Classify every move (ply 1..N) using MultiPV-2 before-eval, played after-eval, and SEE sacrifices
     const allSans = moves.map((m) => m.san);
-    const openingName = detectOpening(allSans);
+    const openingMatch = detectOpeningWithEco(allSans);
+    const openingName = openingMatch ? openingMatch.name : null;
+    const openingEco = openingMatch ? openingMatch.eco : null;
 
     const classifiedMoves = [];
     const whiteMoveMetrics = [];
@@ -1694,6 +1776,7 @@ export class StockfishEngine {
     return {
       aborted: false,
       openingName,
+      openingEco,
       positionEvals: posEvals,
       moves: classifiedMoves,
       accuracy: {

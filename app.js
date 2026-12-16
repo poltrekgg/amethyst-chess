@@ -16,12 +16,18 @@ import {
   formatEvalLabel,
   evalToWhiteBarPercent,
   detectOpening,
+  detectOpeningWithEco,
+  setEcoOpeningsMap,
   computeRealisticBotDelayMs,
   normalizeStandardUciMove
 } from './engine.js';
 import { P2PMultiplayerManager, normalizeRoomCode } from './multiplayer.js';
 import {
   RankedMultiplayerManager,
+  BADGE_DEFINITIONS,
+  getUtcDateString,
+  computeNextDailyStreak,
+  calculatePuzzleRatingChange,
   getRankedTimeControl,
   getProfileEloForCategory,
   computeEloBounds,
@@ -32,6 +38,7 @@ const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 
 const STORAGE_KEY_NICKNAME = 'amethyst_chess_nickname';
 const STORAGE_KEY_THEME = 'amethyst_chess_theme';
+const STORAGE_KEY_PUZZLE_LOCAL = 'amethyst_chess_puzzle_local';
 
 export const COLOR_THEMES = [
   {
@@ -718,8 +725,125 @@ const state = {
   // UI tabs & Analysis state
   activeTab: 'setup', // 'setup' | 'play' | 'analysis'
   analysisRunning: false,
-  analysisResult: null // Output of engine.analyzeFullGame()
+  analysisResult: null, // Output of engine.analyzeFullGame()
+
+  // Tactical Puzzles (Daily Puzzle & 3-Minute Puzzle Rush) + Local Guest Fallback Stats
+  isPuzzleMode: false,
+  puzzle: {
+    loaded: false,
+    loading: false,
+    list: [],
+    subMode: 'daily', // 'daily' | 'rush'
+    activePuzzle: null,
+    isDailySlot: true,
+    stepIndex: 0,
+    awaitingSetupAnim: false,
+    awaitingReplyAnim: false,
+    solved: false,
+    failed: false,
+    failedOnThisPuzzle: false,
+    hintSquare: null,
+    feedback: null, // { type: 'success'|'error'|'hint', text: string }
+    rushActive: false,
+    rushScore: 0,
+    rushStrikes: 0,
+    rushRemainingMs: 180000,
+    rushEndPerf: 0,
+    rushCurrentTargetRating: 820,
+    rushUsedIds: new Set(),
+    rushHistory: [] // Array<{ id, rating, ok }>
+  },
+  localStats: loadLocalPuzzleAndStreakStats(),
+
+  // Clickable Player Profile Modal (Own or Leaderboard Player) + 15-Game Match History
+  profileView: {
+    userId: null,
+    profile: null,
+    isOwn: true,
+    history: [],
+    loadingHistory: false
+  },
+  historyReviewMatchMeta: null, // Optional { whiteName, blackName } when reviewing a PGN from Match History
+
+  // Ephemeral In-Game Quick Chat & Reactions (Supabase Realtime Broadcast / PeerJS — zero DB writes)
+  chat: {
+    open: false,
+    unread: 0,
+    messages: [], // Array<{ id, senderName, text, isMe, isQuick, ts }>
+    toastPreview: ''
+  }
 };
+
+function loadLocalPuzzleAndStreakStats() {
+  const defaults = {
+    puzzle_rating: 1000,
+    puzzle_rush_best: 0,
+    current_streak: 0,
+    last_active_date: null,
+    daily_completed_date: null,
+    badges: []
+  };
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PUZZLE_LOCAL);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    return {
+      puzzle_rating: Number.isFinite(Number(parsed.puzzle_rating))
+        ? Math.max(400, Math.round(Number(parsed.puzzle_rating)))
+        : 1000,
+      puzzle_rush_best: Number.isFinite(Number(parsed.puzzle_rush_best))
+        ? Math.max(0, Math.round(Number(parsed.puzzle_rush_best)))
+        : 0,
+      current_streak: Number.isFinite(Number(parsed.current_streak))
+        ? Math.max(0, Math.round(Number(parsed.current_streak)))
+        : 0,
+      last_active_date: parsed.last_active_date ? String(parsed.last_active_date).slice(0, 10) : null,
+      daily_completed_date: parsed.daily_completed_date
+        ? String(parsed.daily_completed_date).slice(0, 10)
+        : null,
+      badges: Array.isArray(parsed.badges) ? Array.from(new Set(parsed.badges)) : []
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveLocalPuzzleAndStreakStats() {
+  try {
+    localStorage.setItem(STORAGE_KEY_PUZZLE_LOCAL, JSON.stringify(state.localStats));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function getEffectivePuzzleRating() {
+  if (state.authVerified && state.authProfile) {
+    return state.authProfile.puzzle_rating ?? 1000;
+  }
+  return state.localStats.puzzle_rating ?? 1000;
+}
+
+function getEffectiveRushBest() {
+  if (state.authVerified && state.authProfile) {
+    return Math.max(state.authProfile.puzzle_rush_best ?? 0, state.localStats.puzzle_rush_best ?? 0);
+  }
+  return state.localStats.puzzle_rush_best ?? 0;
+}
+
+function getEffectiveCurrentStreak() {
+  if (state.authVerified && state.authProfile) {
+    return state.authProfile.current_streak ?? 0;
+  }
+  return state.localStats.current_streak ?? 0;
+}
+
+function getEffectiveBadges() {
+  const merged = new Set(state.localStats.badges || []);
+  if (state.authVerified && state.authProfile && Array.isArray(state.authProfile.badges)) {
+    for (const b of state.authProfile.badges) merged.add(b);
+  }
+  return Array.from(merged);
+}
 
 function isOnlineHumanMatch() {
   return Boolean(state.isMultiplayer || state.isRanked);
@@ -778,12 +902,15 @@ const dom = {
   rankedLiveDot: document.getElementById('ranked-live-dot'),
   modeTabP2p: document.getElementById('mode-tab-p2p'),
   p2pLiveDot: document.getElementById('p2p-live-dot'),
+  modeTabPuzzles: document.getElementById('mode-tab-puzzles'),
+  puzzlesLiveDot: document.getElementById('puzzles-live-dot'),
   enginePill: document.getElementById('engine-status-pill'),
   engineText: document.getElementById('engine-status-text'),
   btnOpenAuth: document.getElementById('btn-open-auth'),
   btnOpenProfile: document.getElementById('btn-open-profile'),
   topbarProfileAvatar: document.getElementById('topbar-profile-avatar'),
   topbarProfileName: document.getElementById('topbar-profile-name'),
+  topbarProfileStreak: document.getElementById('topbar-profile-streak'),
   topbarProfileElo: document.getElementById('topbar-profile-elo'),
   themeMenuWrap: document.getElementById('theme-menu-wrap'),
   btnTheme: document.getElementById('btn-board-theme'),
@@ -825,6 +952,23 @@ const dom = {
   thinkingBottom: document.getElementById('thinking-bottom'),
   capturedBottom: document.getElementById('captured-bottom'),
   clockBottom: document.getElementById('clock-bottom'),
+
+  // Live ECO Opening Explorer Banner
+  openingExplorerBanner: document.getElementById('opening-explorer-banner'),
+  openingEcoCode: document.getElementById('opening-eco-code'),
+  openingEcoName: document.getElementById('opening-eco-name'),
+
+  // Collapsible In-Game Quick Chat & Reactions
+  quickChatWidget: document.getElementById('quick-chat-widget'),
+  btnChatToggle: document.getElementById('btn-chat-toggle'),
+  chatUnreadBadge: document.getElementById('chat-unread-badge'),
+  chatToastPreview: document.getElementById('chat-toast-preview'),
+  quickChatBody: document.getElementById('quick-chat-body'),
+  chatMessagesList: document.getElementById('chat-messages-list'),
+  quickReactionsRow: document.getElementById('quick-reactions-row'),
+  chatInputForm: document.getElementById('chat-input-form'),
+  chatTextInput: document.getElementById('chat-text-input'),
+  btnChatSend: document.getElementById('btn-chat-send'),
 
   // Board & overlays
   boardFrame: document.getElementById('board-frame'),
@@ -911,6 +1055,36 @@ const dom = {
   p2pJoinCard: document.getElementById('p2p-join-card'),
   p2pJoinCodeInput: document.getElementById('p2p-join-code-input'),
   btnJoinRoom: document.getElementById('btn-join-room'),
+
+  // Tactical Puzzles controls (Daily Puzzle & 3-Minute Puzzle Rush)
+  setupPuzzlesControls: document.getElementById('setup-puzzles-controls'),
+  puzzleSubtabDaily: document.getElementById('puzzle-subtab-daily'),
+  puzzleSubtabRush: document.getElementById('puzzle-subtab-rush'),
+  puzzleUserRating: document.getElementById('puzzle-user-rating'),
+  puzzleRushBest: document.getElementById('puzzle-rush-best'),
+  puzzleUserStreak: document.getElementById('puzzle-user-streak'),
+  puzzleDailyCard: document.getElementById('puzzle-daily-card'),
+  puzzleDailyTitle: document.getElementById('puzzle-daily-title'),
+  puzzleDailyRatingPill: document.getElementById('puzzle-daily-rating-pill'),
+  puzzleDailyTurnBadge: document.getElementById('puzzle-daily-turn-badge'),
+  puzzleDailyDate: document.getElementById('puzzle-daily-date'),
+  puzzleDailyThemes: document.getElementById('puzzle-daily-themes'),
+  puzzleDailyFeedback: document.getElementById('puzzle-daily-feedback'),
+  btnPuzzleHint: document.getElementById('btn-puzzle-hint'),
+  btnPuzzleSolution: document.getElementById('btn-puzzle-solution'),
+  btnPuzzleRetry: document.getElementById('btn-puzzle-retry'),
+  btnPuzzleNextRandom: document.getElementById('btn-puzzle-next-random'),
+  puzzleRushCard: document.getElementById('puzzle-rush-card'),
+  rushTimerDisplay: document.getElementById('rush-timer-display'),
+  rushScoreDisplay: document.getElementById('rush-score-display'),
+  rushLivesDisplay: document.getElementById('rush-lives-display'),
+  rushTurnBadge: document.getElementById('rush-turn-badge'),
+  rushCurrentRating: document.getElementById('rush-current-rating'),
+  rushFeedback: document.getElementById('rush-feedback'),
+  rushHistoryStrip: document.getElementById('rush-history-strip'),
+  btnRushStart: document.getElementById('btn-rush-start'),
+  btnRushStop: document.getElementById('btn-rush-stop'),
+
   selectedThemePill: document.getElementById('selected-theme-pill'),
   setupThemeGrid: document.getElementById('setup-theme-grid'),
   btnStartGame: document.getElementById('btn-start-game'),
@@ -993,6 +1167,7 @@ const dom = {
   btnCloseProfileModal: document.getElementById('btn-close-profile-modal'),
   profileModalAvatar: document.getElementById('profile-modal-avatar'),
   profileModalUsername: document.getElementById('profile-modal-username'),
+  profileModalStreak: document.getElementById('profile-modal-streak'),
   profileModalEmail: document.getElementById('profile-modal-email'),
   profileEloBullet: document.getElementById('profile-elo-bullet'),
   profileEloBlitz: document.getElementById('profile-elo-blitz'),
@@ -1001,6 +1176,16 @@ const dom = {
   profileStatLosses: document.getElementById('profile-stat-losses'),
   profileStatDraws: document.getElementById('profile-stat-draws'),
   profileStatWinrate: document.getElementById('profile-stat-winrate'),
+  profilePuzzleRating: document.getElementById('profile-puzzle-rating'),
+  profileRushBest: document.getElementById('profile-rush-best'),
+  profileBadgesCount: document.getElementById('profile-badges-count'),
+  profileBadgesGrid: document.getElementById('profile-badges-grid'),
+  profileEloChartMeta: document.getElementById('profile-elo-chart-meta'),
+  profileEloChartSvg: document.getElementById('profile-elo-chart-svg'),
+  profileEloChartEmpty: document.getElementById('profile-elo-chart-empty'),
+  profileHistoryCount: document.getElementById('profile-history-count'),
+  profileHistoryStatus: document.getElementById('profile-history-status'),
+  profileMatchHistoryList: document.getElementById('profile-match-history-list'),
   btnRefreshProfile: document.getElementById('btn-refresh-profile'),
   btnSignOut: document.getElementById('btn-sign-out')
 };
@@ -1171,13 +1356,29 @@ function teardownP2PSession({ notifyPeer = true } = {}) {
 }
 
 function switchSetupMode(mode, { openSetupTab = false } = {}) {
-  const nextMode = mode === 'p2p' ? 'p2p' : mode === 'ranked' ? 'ranked' : 'ai';
+  const nextMode =
+    mode === 'p2p'
+      ? 'p2p'
+      : mode === 'ranked'
+        ? 'ranked'
+        : mode === 'puzzles'
+          ? 'puzzles'
+          : 'ai';
+  const wasPuzzles = state.setupMode === 'puzzles' || state.isPuzzleMode;
   state.setupMode = nextMode;
   state.p2pLobbyErrorMsg = '';
   state.rankedLobbyErrorMsg = '';
 
+  if (nextMode !== 'puzzles' && wasPuzzles) {
+    exitPuzzleMode({ restoreDefaultBoard: !state.matchActive });
+  }
+
   if (nextMode === 'ranked' && !state.leaderboardLoadedOnce && !state.leaderboardLoading) {
     refreshLeaderboard();
+  }
+
+  if (nextMode === 'puzzles') {
+    enterPuzzleMode(state.puzzle.subMode || 'daily');
   }
 
   if (openSetupTab && state.activeTab !== 'setup') {
@@ -1476,7 +1677,10 @@ function respondToDrawOffer(accepted) {
 }
 
 function handleRematchClick() {
-  if (!state.isMultiplayer || !state.p2pConnected || !state.gameOver) return;
+  const canP2pRematch = Boolean(state.isMultiplayer && state.p2pConnected && state.gameOver);
+  const canRankedRematch = Boolean(state.isRanked && state.rankedMatchId && state.gameOver && ranked);
+  if (!canP2pRematch && !canRankedRematch) return;
+
   if (state.rematchOfferReceived) {
     respondToRematchOffer(true);
     return;
@@ -1484,16 +1688,38 @@ function handleRematchClick() {
   if (state.rematchOfferSent) return;
 
   state.rematchOfferSent = true;
-  multiplayer.send({ type: 'REMATCH_OFFER' });
+  if (canRankedRematch) {
+    ranked.sendRematchOffer();
+  } else {
+    multiplayer.send({ type: 'REMATCH_OFFER' });
+  }
   renderAll();
   syncGameOverModalButtons();
 }
 
-function respondToRematchOffer(accepted) {
-  if (!state.isMultiplayer || !state.rematchOfferReceived) return;
+async function respondToRematchOffer(accepted) {
+  if (!isOnlineHumanMatch() || !state.rematchOfferReceived) return;
   state.rematchOfferReceived = false;
   if (state.p2pAlert && state.p2pAlert.type === 'rematch-offer') {
     state.p2pAlert = null;
+  }
+
+  if (state.isRanked && ranked) {
+    if (accepted) {
+      try {
+        showTemporaryP2PInfoAlert('Starting rematch with swapped colors...');
+        await ranked.acceptRematchAndCreateMatch();
+      } catch (err) {
+        showTemporaryP2PInfoAlert(err?.message || 'Could not start ranked rematch.');
+        renderAll();
+        syncGameOverModalButtons();
+      }
+    } else {
+      ranked.declineRematchOffer();
+      renderAll();
+      syncGameOverModalButtons();
+    }
+    return;
   }
 
   if (accepted) {
@@ -1721,6 +1947,17 @@ function handleMultiplayerPacket(pkt) {
       showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the rematch`);
       renderLiveHeader();
       syncGameOverModalButtons();
+      break;
+    }
+
+    case 'CHAT': {
+      if (!state.isMultiplayer || !pkt.text) return;
+      receiveIncomingChatMessage({
+        id: pkt.id || `${Date.now()}`,
+        senderName: pkt.senderName || getOpponentNickname(),
+        text: String(pkt.text).slice(0, 120),
+        isQuick: Boolean(pkt.isQuick)
+      });
       break;
     }
 
@@ -1952,8 +2189,48 @@ function openProfileModal() {
     openAuthModal('signin');
     return;
   }
+  openPlayerProfileModal(state.authUser?.id || state.authProfile.id, state.authProfile);
+}
+
+async function openPlayerProfileModal(userId, initialProfile = null) {
+  const isOwn = Boolean(
+    state.authVerified &&
+      state.authUser &&
+      (!userId || userId === state.authUser.id)
+  );
+  const targetId = userId || state.authUser?.id || initialProfile?.id || null;
+  const seedProfile = initialProfile || (isOwn ? state.authProfile : null);
+
+  state.profileView = {
+    userId: targetId,
+    profile: seedProfile,
+    isOwn,
+    history: [],
+    loadingHistory: Boolean(targetId && ranked)
+  };
+
   renderProfileModal();
   dom.profileModal.classList.remove('hidden');
+
+  if (!targetId || !ranked) return;
+
+  try {
+    const [freshProf, history] = await Promise.all([
+      isOwn ? ranked.refreshProfile() : ranked.fetchProfileById(targetId),
+      ranked.fetchPlayerMatchHistory(targetId, 15)
+    ]);
+    if (state.profileView.userId !== targetId) return;
+    if (freshProf) {
+      state.profileView.profile = freshProf;
+    }
+    state.profileView.history = Array.isArray(history) ? history : [];
+    state.profileView.loadingHistory = false;
+    renderProfileModal();
+  } catch (err) {
+    if (state.profileView.userId !== targetId) return;
+    state.profileView.loadingHistory = false;
+    renderProfileModal();
+  }
 }
 
 function closeProfileModal() {
@@ -1961,23 +2238,550 @@ function closeProfileModal() {
 }
 
 function renderProfileModal() {
-  const prof = state.authProfile;
+  const view = state.profileView;
+  const isOwn = Boolean(view?.isOwn || (!view?.userId && state.authVerified));
+  const prof = view?.profile || (isOwn ? state.authProfile : null);
   if (!prof) return;
+
   dom.profileModalAvatar.textContent = getAvatarInitialsForName(prof.username);
   dom.profileModalUsername.textContent = prof.username;
-  dom.profileModalEmail.textContent = state.authUser?.email
-    ? `${state.authUser.email} • Verified`
-    : 'Verified Ranked Account';
-  dom.profileEloBullet.textContent = String(prof.elo_bullet);
-  dom.profileEloBlitz.textContent = String(prof.elo_blitz);
-  dom.profileEloRapid.textContent = String(prof.elo_rapid);
-  dom.profileStatWins.textContent = String(prof.wins);
-  dom.profileStatLosses.textContent = String(prof.losses);
-  dom.profileStatDraws.textContent = String(prof.draws);
+  if (dom.profileModalStreak) {
+    const st = isOwn ? getEffectiveCurrentStreak() : prof.current_streak ?? 0;
+    dom.profileModalStreak.textContent = `🔥 ${st}`;
+    dom.profileModalStreak.title = `${st}-day active streak`;
+  }
+  dom.profileModalEmail.textContent = isOwn
+    ? state.authUser?.email
+      ? `${state.authUser.email} • Verified`
+      : 'Verified Ranked Account'
+    : 'Public Ranked Player Profile';
 
-  const totalGames = prof.wins + prof.losses + prof.draws;
+  if (dom.btnSignOut) {
+    dom.btnSignOut.classList.toggle('hidden', !isOwn);
+  }
+
+  dom.profileEloBullet.textContent = String(prof.elo_bullet ?? 1000);
+  dom.profileEloBlitz.textContent = String(prof.elo_blitz ?? 1000);
+  dom.profileEloRapid.textContent = String(prof.elo_rapid ?? 1000);
+  dom.profileStatWins.textContent = String(prof.wins ?? 0);
+  dom.profileStatLosses.textContent = String(prof.losses ?? 0);
+  dom.profileStatDraws.textContent = String(prof.draws ?? 0);
+
+  const totalGames = (prof.wins ?? 0) + (prof.losses ?? 0) + (prof.draws ?? 0);
   dom.profileStatWinrate.textContent =
-    totalGames > 0 ? `${Math.round((prof.wins / totalGames) * 100)}%` : '--%';
+    totalGames > 0 ? `${Math.round(((prof.wins ?? 0) / totalGames) * 100)}%` : '--%';
+
+  if (dom.profilePuzzleRating) {
+    dom.profilePuzzleRating.textContent = String(
+      isOwn ? getEffectivePuzzleRating() : prof.puzzle_rating ?? 1000
+    );
+  }
+  if (dom.profileRushBest) {
+    dom.profileRushBest.textContent = String(
+      isOwn ? getEffectiveRushBest() : prof.puzzle_rush_best ?? 0
+    );
+  }
+
+  if (dom.profileBadgesGrid) {
+    const unlockedSet = new Set(
+      isOwn ? getEffectiveBadges() : Array.isArray(prof.badges) ? prof.badges : []
+    );
+    const defs = Array.isArray(BADGE_DEFINITIONS) ? BADGE_DEFINITIONS : [];
+    dom.profileBadgesGrid.innerHTML = '';
+    let unlockedCount = 0;
+    for (const def of defs) {
+      const unlocked = unlockedSet.has(def.id);
+      if (unlocked) unlockedCount++;
+      const chip = document.createElement('span');
+      chip.className = `badge-chip ${unlocked ? `badge-unlocked badge-tier-${def.tier || 'purple'}` : ''}`;
+      chip.title = unlocked ? `Unlocked: ${def.desc}` : `Locked: ${def.desc}`;
+      chip.textContent = `${def.icon} ${def.label}`;
+      dom.profileBadgesGrid.appendChild(chip);
+    }
+    if (dom.profileBadgesCount) {
+      dom.profileBadgesCount.textContent = `${unlockedCount} / ${defs.length}`;
+    }
+  }
+
+  renderProfileEloChart(view?.history || [], prof);
+  renderProfileMatchHistory(view?.history || [], Boolean(view?.loadingHistory));
+}
+
+function renderProfileEloChart(historyDesc, profile) {
+  if (!dom.profileEloChartSvg || !dom.profileEloChartEmpty) return;
+  const chrono = Array.isArray(historyDesc) ? [...historyDesc].reverse() : [];
+  if (chrono.length === 0) {
+    dom.profileEloChartSvg.classList.add('hidden');
+    dom.profileEloChartEmpty.classList.remove('hidden');
+    if (dom.profileEloChartMeta) {
+      dom.profileEloChartMeta.textContent = 'No completed matches yet';
+    }
+    return;
+  }
+
+  // Build ELO points starting from first match's pre-match ELO through each post-match ELO
+  const points = [chrono[0].myEloBefore];
+  for (const m of chrono) {
+    points.push(m.myEloAfter);
+  }
+
+  const minVal = Math.min(...points);
+  const maxVal = Math.max(...points);
+  const padMin = Math.floor((minVal - 20) / 10) * 10;
+  const padMax = Math.ceil((maxVal + 20) / 10) * 10;
+  const span = Math.max(40, padMax - padMin);
+
+  const W = 460;
+  const H = 116;
+  const left = 40;
+  const right = 12;
+  const top = 12;
+  const bottom = 18;
+  const plotW = W - left - right;
+  const plotH = H - top - bottom;
+
+  const xAt = (i) =>
+    points.length <= 1 ? left + plotW / 2 : left + (i / (points.length - 1)) * plotW;
+  const yAt = (val) => top + plotH - ((val - padMin) / span) * plotH;
+
+  const coords = points.map((v, i) => ({ x: xAt(i), y: yAt(v), v }));
+  const linePts = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const areaPts = `${coords[0].x.toFixed(1)},${(top + plotH).toFixed(1)} ${linePts} ${coords[
+    coords.length - 1
+  ].x.toFixed(1)},${(top + plotH).toFixed(1)}`;
+  const midVal = Math.round((padMin + padMax) / 2);
+
+  dom.profileEloChartSvg.innerHTML = `
+    <line x1="${left}" y1="${top}" x2="${W - right}" y2="${top}" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+    <line x1="${left}" y1="${(top + plotH / 2).toFixed(1)}" x2="${W - right}" y2="${(top + plotH / 2).toFixed(1)}" stroke="rgba(255,255,255,0.1)" stroke-dasharray="3,3" stroke-width="1" />
+    <line x1="${left}" y1="${top + plotH}" x2="${W - right}" y2="${top + plotH}" stroke="rgba(255,255,255,0.1)" stroke-width="1" />
+    <text x="${left - 6}" y="${top + 4}" text-anchor="end" fill="#94a3b8" font-size="10" font-family="JetBrains Mono, monospace">${padMax}</text>
+    <text x="${left - 6}" y="${(top + plotH / 2 + 3).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10" font-family="JetBrains Mono, monospace">${midVal}</text>
+    <text x="${left - 6}" y="${top + plotH + 3}" text-anchor="end" fill="#94a3b8" font-size="10" font-family="JetBrains Mono, monospace">${padMin}</text>
+    <polygon points="${areaPts}" fill="var(--purple-subtle)" />
+    <polyline points="${linePts}" fill="none" stroke="var(--purple-500)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+    ${coords
+      .map(
+        (p, idx) =>
+          `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${
+            idx === coords.length - 1 ? 4.2 : 2.8
+          }" fill="var(--purple-400)" stroke="var(--bg-charcoal)" stroke-width="1.4"><title>${p.v} ELO</title></circle>`
+      )
+      .join('')}
+  `;
+
+  dom.profileEloChartSvg.classList.remove('hidden');
+  dom.profileEloChartEmpty.classList.add('hidden');
+  if (dom.profileEloChartMeta) {
+    dom.profileEloChartMeta.textContent = `Last ${chrono.length} games • ${minVal}–${maxVal} ELO`;
+  }
+}
+
+function renderProfileMatchHistory(historyDesc, loading) {
+  if (!dom.profileMatchHistoryList || !dom.profileHistoryStatus) return;
+  dom.profileMatchHistoryList.innerHTML = '';
+
+  if (dom.profileHistoryCount) {
+    dom.profileHistoryCount.textContent = `${historyDesc.length} ${
+      historyDesc.length === 1 ? 'game' : 'games'
+    }`;
+  }
+
+  if (loading) {
+    dom.profileHistoryStatus.textContent = 'Loading recent matches...';
+    dom.profileHistoryStatus.classList.remove('hidden');
+    return;
+  }
+
+  if (!historyDesc || historyDesc.length === 0) {
+    dom.profileHistoryStatus.textContent = 'No completed ranked matches recorded yet.';
+    dom.profileHistoryStatus.classList.remove('hidden');
+    return;
+  }
+
+  dom.profileHistoryStatus.classList.add('hidden');
+  const frag = document.createDocumentFragment();
+
+  for (const m of historyDesc) {
+    const row = document.createElement('div');
+    row.className = 'history-match-row';
+
+    const left = document.createElement('div');
+    left.className = 'history-match-left';
+
+    const outcomePill = document.createElement('span');
+    outcomePill.className = `history-outcome-pill is-${m.outcome}`;
+    outcomePill.textContent = m.outcome === 'win' ? 'WIN' : m.outcome === 'loss' ? 'LOSS' : 'DRAW';
+    left.appendChild(outcomePill);
+
+    const meta = document.createElement('div');
+    meta.className = 'history-match-meta';
+
+    const top = document.createElement('div');
+    top.className = 'history-match-top';
+    const oppSpan = document.createElement('span');
+    oppSpan.textContent = `vs. ${m.opponentUsername} (${m.opponentElo})`;
+    top.appendChild(oppSpan);
+
+    const deltaSpan = document.createElement('span');
+    const sign = m.eloDelta > 0 ? '+' : '';
+    deltaSpan.className = `history-elo-delta ${
+      m.eloDelta > 0 ? 'is-gain' : m.eloDelta < 0 ? 'is-loss' : ''
+    }`;
+    deltaSpan.textContent = `${sign}${m.eloDelta}`;
+    top.appendChild(deltaSpan);
+    meta.appendChild(top);
+
+    const sub = document.createElement('div');
+    sub.className = 'history-match-sub';
+    const openLabel = m.openingName
+      ? m.openingEco
+        ? `${m.openingEco} ${m.openingName}`
+        : m.openingName
+      : 'Standard Game';
+    const accLabel = m.myAccuracy !== null ? ` • Acc: ${m.myAccuracy}%` : '';
+    sub.textContent = `${m.timeControl} • ${openLabel}${accLabel}`;
+    sub.title = sub.textContent;
+    meta.appendChild(sub);
+
+    left.appendChild(meta);
+    row.appendChild(left);
+
+    const actions = document.createElement('div');
+    actions.className = 'history-match-actions';
+
+    const btnAnalyze = document.createElement('button');
+    btnAnalyze.type = 'button';
+    btnAnalyze.className = 'history-mini-btn btn-analyze-hist';
+    btnAnalyze.textContent = 'Analyze';
+    btnAnalyze.disabled = !m.pgn && (!m.moves || m.moves.length === 0);
+    btnAnalyze.addEventListener('click', () => loadMatchHistoryGameIntoAnalysis(m));
+    actions.appendChild(btnAnalyze);
+
+    const btnCopyPgn = document.createElement('button');
+    btnCopyPgn.type = 'button';
+    btnCopyPgn.className = 'history-mini-btn';
+    btnCopyPgn.textContent = 'Copy PGN';
+    btnCopyPgn.disabled = !m.pgn;
+    btnCopyPgn.addEventListener('click', async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText && m.pgn) {
+          await navigator.clipboard.writeText(m.pgn);
+        }
+        btnCopyPgn.textContent = 'Copied!';
+        setTimeout(() => {
+          btnCopyPgn.textContent = 'Copy PGN';
+        }, 1600);
+      } catch {
+        btnCopyPgn.textContent = 'Copy failed';
+      }
+    });
+    actions.appendChild(btnCopyPgn);
+
+    row.appendChild(actions);
+    frag.appendChild(row);
+  }
+
+  dom.profileMatchHistoryList.appendChild(frag);
+}
+
+/**
+ * Loads a completed match's PGN (or move list) from Match History directly into
+ * the local Stockfish WASM Post-Game Analysis view.
+ */
+function loadMatchHistoryGameIntoAnalysis(matchItem) {
+  if (!matchItem) return;
+  closeProfileModal();
+  audio.ensureContext();
+  if (state.isPuzzleMode) {
+    exitPuzzleMode({ restoreDefaultBoard: false });
+  }
+  if (state.p2pConnected || state.p2pHostingWaiting) {
+    teardownP2PSession({ notifyPeer: true });
+  }
+  if (ranked && state.rankedSearching) {
+    handleCancelRankedQueue();
+  }
+  if (ranked && state.isRanked) {
+    ranked.leaveActiveMatchChannel();
+  }
+
+  const parsedMoves = [];
+  let loadedOk = false;
+  if (matchItem.pgn) {
+    try {
+      const parser = new Chess();
+      parser.loadPgn(matchItem.pgn);
+      const hist = parser.history({ verbose: true });
+      if (hist.length > 0) {
+        for (const h of hist) parsedMoves.push(h.san);
+        loadedOk = true;
+      }
+    } catch {
+      loadedOk = false;
+    }
+  }
+  if (!loadedOk && Array.isArray(matchItem.moves) && matchItem.moves.length > 0) {
+    for (const m of matchItem.moves) {
+      const san = typeof m === 'string' ? m : m?.san;
+      if (san) parsedMoves.push(san);
+    }
+  }
+  if (parsedMoves.length === 0) return;
+
+  resetBoardState({
+    playerColor: matchItem.myColor || 'w',
+    level: state.setupLevel,
+    seconds: 0,
+    startActive: false,
+    isMultiplayer: false,
+    isRanked: false
+  });
+  state.isSampleGame = false;
+  state.historyReviewMatchMeta = {
+    whiteName: matchItem.whiteUsername || 'White',
+    blackName: matchItem.blackUsername || 'Black',
+    matchId: matchItem.id || null
+  };
+
+  for (const san of parsedMoves) {
+    const fenBefore = state.chess.fen();
+    const moveObj = state.chess.move(san);
+    if (!moveObj) break;
+    const ply = state.moveRecords.length + 1;
+    const snap = createPositionSnapshot(state.chess, ply, {
+      from: moveObj.from,
+      to: moveObj.to
+    });
+    state.positions.push(snap);
+    state.moveRecords.push({
+      ply,
+      moveNumber: Math.ceil(ply / 2),
+      color: moveObj.color,
+      san: moveObj.san,
+      uci: `${moveObj.from}${moveObj.to}${moveObj.promotion || ''}`,
+      from: moveObj.from,
+      to: moveObj.to,
+      piece: moveObj.piece,
+      captured: moveObj.captured || (moveObj.flags.includes('e') ? 'p' : null),
+      promotion: moveObj.promotion || null,
+      flags: moveObj.flags || '',
+      fenBefore,
+      fenAfter: snap.fen
+    });
+  }
+
+  state.gameOver = {
+    outcome: matchItem.outcome || 'draw',
+    winner:
+      matchItem.outcome === 'win'
+        ? matchItem.myColor
+        : matchItem.outcome === 'loss'
+          ? matchItem.myColor === 'w'
+            ? 'b'
+            : 'w'
+          : null,
+    badge: 'MATCH REVIEW',
+    title: `${matchItem.whiteUsername} vs. ${matchItem.blackUsername}`,
+    subtitle: `${matchItem.timeControl}${matchItem.openingName ? ` • ${matchItem.openingName}` : ''}`
+  };
+  state.viewPly = state.positions.length - 1;
+  launchGameReview();
+}
+
+function buildCurrentGamePgn() {
+  if (!state.moveRecords || state.moveRecords.length === 0) return '';
+  const whiteName =
+    state.playerColor === 'w' ? getPlayerNickname() : getOpponentDisplayName();
+  const blackName =
+    state.playerColor === 'b' ? getPlayerNickname() : getOpponentDisplayName();
+  const opening = getDeepestOpeningForFullGame();
+  const resultTag =
+    state.gameOver?.winner === 'w'
+      ? '1-0'
+      : state.gameOver?.winner === 'b'
+        ? '0-1'
+        : state.gameOver
+          ? '1/2-1/2'
+          : '*';
+
+  const headers = [
+    `[Event "Amethyst Chess ${state.isRanked ? 'Ranked' : 'Match'}"]`,
+    `[White "${String(whiteName).replace(/"/g, '')}"]`,
+    `[Black "${String(blackName).replace(/"/g, '')}"]`
+  ];
+  if (opening?.eco) headers.push(`[ECO "${opening.eco}"]`);
+  if (opening?.name) headers.push(`[Opening "${opening.name.replace(/"/g, '')}"]`);
+  headers.push(`[Result "${resultTag}"]`);
+
+  const tokens = [];
+  for (let i = 0; i < state.moveRecords.length; i++) {
+    const mv = state.moveRecords[i];
+    if (i % 2 === 0) {
+      tokens.push(`${Math.floor(i / 2) + 1}. ${mv.san}`);
+    } else {
+      tokens.push(mv.san);
+    }
+  }
+  tokens.push(resultTag);
+  return `${headers.join('\n')}\n\n${tokens.join(' ')}`;
+}
+
+/* ==========================================================================
+   In-Game Quick Chat & Reactions Controller (Ephemeral Realtime Broadcast)
+   ========================================================================== */
+
+let chatToastClearTimer = null;
+
+function resetQuickChatState() {
+  if (chatToastClearTimer) {
+    clearTimeout(chatToastClearTimer);
+    chatToastClearTimer = null;
+  }
+  state.chat = {
+    open: false,
+    unread: 0,
+    messages: [],
+    toastPreview: ''
+  };
+}
+
+function toggleQuickChatWidget() {
+  state.chat.open = !state.chat.open;
+  if (state.chat.open) {
+    state.chat.unread = 0;
+    state.chat.toastPreview = '';
+  }
+  renderQuickChatWidget();
+  if (state.chat.open && dom.chatMessagesList) {
+    dom.chatMessagesList.scrollTop = dom.chatMessagesList.scrollHeight;
+  }
+}
+
+function sendQuickChatMessage(rawText, isQuick = false) {
+  const clean = String(rawText || '').trim().slice(0, 120);
+  if (!clean) return;
+  const canSendRanked = Boolean(state.isRanked && state.rankedMatchId && ranked);
+  const canSendP2p = Boolean(state.isMultiplayer && state.p2pConnected);
+  if (!canSendRanked && !canSendP2p) return;
+
+  const senderName = getPlayerNickname();
+  const msg = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    senderName,
+    text: clean,
+    isMe: true,
+    isQuick: Boolean(isQuick),
+    ts: Date.now()
+  };
+
+  if (canSendRanked) {
+    ranked.sendChatMessage({ text: clean, isQuick });
+  } else {
+    multiplayer.send({
+      type: 'CHAT',
+      id: msg.id,
+      senderName,
+      text: clean,
+      isQuick: Boolean(isQuick)
+    });
+  }
+
+  state.chat.messages.push(msg);
+  if (state.chat.messages.length > 50) {
+    state.chat.messages.shift();
+  }
+  renderQuickChatWidget();
+  if (dom.chatMessagesList) {
+    dom.chatMessagesList.scrollTop = dom.chatMessagesList.scrollHeight;
+  }
+}
+
+function receiveIncomingChatMessage({ id, senderName, text, isQuick = false }) {
+  const clean = String(text || '').trim().slice(0, 120);
+  if (!clean) return;
+  const from = String(senderName || getOpponentNickname()).trim().slice(0, 18);
+
+  state.chat.messages.push({
+    id: id || `${Date.now()}`,
+    senderName: from,
+    text: clean,
+    isMe: false,
+    isQuick: Boolean(isQuick),
+    ts: Date.now()
+  });
+  if (state.chat.messages.length > 50) {
+    state.chat.messages.shift();
+  }
+
+  if (!state.chat.open) {
+    state.chat.unread = Math.min(99, (state.chat.unread || 0) + 1);
+    state.chat.toastPreview = `${from}: ${clean}`;
+    if (chatToastClearTimer) clearTimeout(chatToastClearTimer);
+    chatToastClearTimer = setTimeout(() => {
+      state.chat.toastPreview = '';
+      renderQuickChatWidget();
+    }, 5500);
+  }
+
+  audio.playPremoveQueue();
+  renderQuickChatWidget();
+  if (state.chat.open && dom.chatMessagesList) {
+    dom.chatMessagesList.scrollTop = dom.chatMessagesList.scrollHeight;
+  }
+}
+
+function renderQuickChatWidget() {
+  if (!dom.quickChatWidget) return;
+  const visible = Boolean(
+    (state.isMultiplayer && state.p2pConnected) || (state.isRanked && state.rankedMatchId)
+  );
+  dom.quickChatWidget.classList.toggle('hidden', !visible);
+  if (!visible) return;
+
+  dom.quickChatWidget.classList.toggle('is-open', state.chat.open);
+  dom.quickChatWidget.classList.toggle('has-unread', state.chat.unread > 0);
+  if (dom.btnChatToggle) {
+    dom.btnChatToggle.setAttribute('aria-expanded', String(state.chat.open));
+  }
+  if (dom.quickChatBody) {
+    dom.quickChatBody.classList.toggle('hidden', !state.chat.open);
+  }
+  if (dom.chatUnreadBadge) {
+    dom.chatUnreadBadge.textContent = String(state.chat.unread || 0);
+    dom.chatUnreadBadge.classList.toggle('hidden', state.chat.open || state.chat.unread <= 0);
+  }
+  if (dom.chatToastPreview) {
+    const showToast = !state.chat.open && Boolean(state.chat.toastPreview);
+    dom.chatToastPreview.textContent = state.chat.toastPreview || '';
+    dom.chatToastPreview.classList.toggle('hidden', !showToast);
+  }
+
+  if (dom.chatMessagesList) {
+    dom.chatMessagesList.innerHTML = '';
+    if (state.chat.messages.length === 0) {
+      const hint = document.createElement('div');
+      hint.className = 'chat-empty-hint';
+      hint.textContent = 'Send a quick reaction or say hello!';
+      dom.chatMessagesList.appendChild(hint);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const m of state.chat.messages) {
+        const row = document.createElement('div');
+        row.className = `chat-msg-row${m.isMe ? ' is-me' : ''}`;
+        const sender = document.createElement('span');
+        sender.className = 'chat-msg-sender';
+        sender.textContent = `${m.senderName}:`;
+        const body = document.createElement('span');
+        body.className = 'chat-msg-text';
+        body.textContent = m.text;
+        row.appendChild(sender);
+        row.appendChild(body);
+        frag.appendChild(row);
+      }
+      dom.chatMessagesList.appendChild(frag);
+    }
+  }
 }
 
 async function handleSignOutClick() {
@@ -1990,6 +2794,7 @@ async function handleSignOutClick() {
   state.rankedSearching = false;
   state.isRanked = false;
   state.rankedMatchId = null;
+  resetQuickChatState();
   stopRankedSearchTimer();
   renderAll();
 }
@@ -2078,6 +2883,11 @@ function startRankedMatchFromPairing(matchCtx) {
   state.rankedEloSummary = null;
   state.rankedLobbyErrorMsg = '';
   state.p2pAlert = null;
+  state.rematchOfferSent = false;
+  state.rematchOfferReceived = false;
+  state.historyReviewMatchMeta = null;
+  dom.gameoverOverlay.classList.add('hidden');
+  resetQuickChatState();
 
   resetBoardState({
     playerColor: matchCtx.myColor,
@@ -2148,6 +2958,36 @@ function handleRankedMatchUpdate(matchRow, broadcastEvent) {
 
     if (broadcastEvent.type === 'GAME_OVER' && !state.gameOver) {
       concludeRankedFromRemote(broadcastEvent.winner, broadcastEvent.reason);
+      return;
+    }
+
+    if (broadcastEvent.type === 'REMATCH_OFFER') {
+      if (state.rematchOfferSent) {
+        respondToRematchOffer(true);
+        return;
+      }
+      clearP2PInfoAlertTimer();
+      state.rematchOfferReceived = true;
+      state.p2pAlert = {
+        type: 'rematch-offer',
+        text: `${getOpponentNickname()} wants a rematch (colors swap)!`
+      };
+      audio.playPremoveQueue();
+      renderAll();
+      syncGameOverModalButtons();
+      return;
+    }
+
+    if (broadcastEvent.type === 'REMATCH_DECLINE') {
+      state.rematchOfferSent = false;
+      showTemporaryP2PInfoAlert(`${getOpponentNickname()} declined the rematch`);
+      renderLiveHeader();
+      syncGameOverModalButtons();
+      return;
+    }
+
+    if (broadcastEvent.type === 'MATCH_CHAT') {
+      receiveIncomingChatMessage(broadcastEvent);
       return;
     }
   }
@@ -2244,12 +3084,16 @@ function concludeRankedFromRemote(winner, reason) {
 async function applyRankedGameOverElo(winner, reason, { isRemoteTrigger = false } = {}) {
   if (!ranked || !state.isRanked || !state.rankedMatchId) return;
   try {
+    const opening = getDeepestOpeningForFullGame();
     const summary = await ranked.finalizeMatch({
       winner: winner || 'draw',
       reason: reason || 'completed',
       finalFen: state.chess.fen(),
       whiteTimeMs: Math.max(0, Math.round(state.clocksMs.w)),
       blackTimeMs: Math.max(0, Math.round(state.clocksMs.b)),
+      ecoCode: opening?.eco || null,
+      openingName: opening?.name || null,
+      pgn: buildCurrentGamePgn(),
       isRemoteTrigger
     });
     if (summary) {
@@ -2349,10 +3193,13 @@ function renderLeaderboard() {
 
     const playerCell = document.createElement('div');
     playerCell.className = 'lb-player-cell';
-    const nameSpan = document.createElement('span');
-    nameSpan.className = 'lb-username';
-    nameSpan.textContent = row.username;
-    playerCell.appendChild(nameSpan);
+    const nameBtn = document.createElement('button');
+    nameBtn.type = 'button';
+    nameBtn.className = 'lb-username lb-username-btn';
+    nameBtn.textContent = row.username;
+    nameBtn.title = `View ${row.username}'s profile & match history`;
+    nameBtn.addEventListener('click', () => openPlayerProfileModal(row.id, row));
+    playerCell.appendChild(nameBtn);
     if (isMe) {
       const meTag = document.createElement('span');
       meTag.className = 'lb-me-tag';
@@ -2443,8 +3290,15 @@ function resetBoardState({
   state.isMultiplayer = isMultiplayer;
   state.isRanked = isRanked;
   if (!isRanked) {
+    if (ranked && state.rankedMatchId) {
+      ranked.leaveActiveMatchChannel();
+    }
     state.rankedMatchId = null;
     state.rankedEloSummary = null;
+  }
+  if (!isRanked && !isMultiplayer) {
+    resetQuickChatState();
+    state.historyReviewMatchMeta = null;
   }
   state.playerColor = playerColor;
   state.orientation = playerColor;
@@ -2537,6 +3391,14 @@ function startNewMatchFromSetup() {
    ========================================================================== */
 
 function canUserMoveNow() {
+  if (state.isPuzzleMode) {
+    const p = state.puzzle;
+    if (!p.activePuzzle || p.awaitingSetupAnim || p.awaitingReplyAnim) return false;
+    if (p.solved || p.failed) return false;
+    if (p.subMode === 'rush' && !p.rushActive) return false;
+    if (state.promotionPending) return false;
+    return state.chess.turn() === state.playerColor;
+  }
   if (state.activeTab === 'analysis') return false;
   if (state.gameOver || state.promotionPending || state.aiThinking) return false;
   if (state.viewPly !== state.positions.length - 1) return false;
@@ -2551,6 +3413,18 @@ function canUserMoveNow() {
 
 function tryPlayerMove(fromSq, toSq) {
   if (!canUserMoveNow()) return false;
+
+  if (state.isPuzzleMode) {
+    const legalVerbose = state.chess.moves({ square: fromSq, verbose: true });
+    const matching = legalVerbose.filter((m) => m.to === toSq);
+    if (matching.length === 0) return false;
+    if (matching.some((m) => Boolean(m.promotion))) {
+      openPromotionModal(fromSq, toSq, state.chess.turn());
+      return true;
+    }
+    handlePuzzlePlayerMove(fromSq, toSq, undefined);
+    return true;
+  }
 
   // If user dragged a piece directly from initial Setup screen without clicking Start Match:
   if (!state.matchActive && state.moveRecords.length === 0) {
@@ -2610,7 +3484,11 @@ function openPromotionModal(from, to, color) {
       const pending = state.promotionPending;
       closePromotionModal();
       if (pending) {
-        commitMove({ from: pending.from, to: pending.to, promotion: p.code });
+        if (state.isPuzzleMode) {
+          handlePuzzlePlayerMove(pending.from, pending.to, p.code);
+        } else {
+          commitMove({ from: pending.from, to: pending.to, promotion: p.code });
+        }
       }
     });
     dom.promotionChoices.appendChild(btn);
@@ -2626,6 +3504,7 @@ function closePromotionModal() {
 }
 
 function canUserQueuePremoveNow() {
+  if (state.isPuzzleMode) return false;
   if (state.activeTab === 'analysis') return false;
   if (!state.matchActive || state.gameOver || state.promotionPending) return false;
   if (state.viewPly !== state.positions.length - 1) return false;
@@ -3293,6 +4172,8 @@ function concludeGameFromBoardRules() {
 
   if (state.isRanked) {
     applyRankedGameOverElo(winner || 'draw', reason);
+  } else {
+    recordUserDailyActivity();
   }
 }
 
@@ -3367,6 +4248,8 @@ function handleFlagTimeout(flaggedColor, { isRemote = false } = {}) {
     applyRankedGameOverElo(state.gameOver.winner || 'draw', 'timeout', {
       isRemoteTrigger: isRemote
     });
+  } else {
+    recordUserDailyActivity();
   }
 }
 
@@ -3431,6 +4314,8 @@ function handleResign({ isRemote = false, resignedColor = null } = {}) {
     applyRankedGameOverElo(winnerColor, 'resignation', {
       isRemoteTrigger: isRemote
     });
+  } else {
+    recordUserDailyActivity();
   }
 }
 
@@ -3458,7 +4343,10 @@ function syncGameOverModalButtons() {
   }
 
   if (!dom.btnGameoverRematch) return;
-  const canRematch = Boolean(state.isMultiplayer && state.gameOver && state.p2pConnected);
+  const canRematch = Boolean(
+    state.gameOver &&
+      ((state.isMultiplayer && state.p2pConnected) || (state.isRanked && state.rankedMatchId))
+  );
   dom.btnGameoverRematch.classList.toggle('hidden', !canRematch);
   if (canRematch) {
     dom.btnGameoverRematch.disabled = state.rematchOfferSent;
@@ -3574,6 +4462,26 @@ async function launchGameReview() {
     if (!result || result.aborted) return;
 
     state.analysisResult = result;
+    // Persist Stockfish Post-Game Analysis accuracies to Supabase matches row when applicable
+    const accMatchId =
+      (state.isRanked && state.rankedMatchId) || state.historyReviewMatchMeta?.matchId || null;
+    if (accMatchId && ranked && result.accuracy) {
+      ranked
+        .saveMatchAccuracy(accMatchId, {
+          whiteAccuracy: result.accuracy.w,
+          blackAccuracy: result.accuracy.b
+        })
+        .catch(() => {});
+    }
+    // Automatically unlock `first_brilliant` achievement when player scored a Brilliant (!!) move
+    if (!state.isSampleGame && Array.isArray(result.moves)) {
+      const playerHadBrilliant = result.moves.some(
+        (m) => m.color === state.playerColor && m.classification?.key === 'brilliant'
+      );
+      if (playerHadBrilliant) {
+        unlockAchievementBadges(['first_brilliant']);
+      }
+    }
     // Jump to move 1 (or keep user's current viewPly if they already clicked around)
     if (state.viewPly === 0 && state.moveRecords.length > 0) {
       state.viewPly = state.moveRecords.length;
@@ -3888,6 +4796,7 @@ function syncBoardInteractiveHighlights() {
     sqEl.classList.toggle('sq-premove-move', isPremoveEmpty);
     sqEl.classList.toggle('dragging-origin', isDraggingOrigin);
     sqEl.classList.toggle('sq-hover-target', isHoverTarget);
+    sqEl.classList.toggle('sq-puzzle-hint', Boolean(state.isPuzzleMode && state.puzzle.hintSquare === sq));
     sqEl.classList.toggle('can-interact', canInteract);
   }
 }
@@ -3949,6 +4858,9 @@ function renderBoard() {
       }
       if (state.selectedSquare === sq) {
         sqEl.classList.add('sq-selected');
+      }
+      if (state.isPuzzleMode && state.puzzle.hintSquare === sq) {
+        sqEl.classList.add('sq-puzzle-hint');
       }
       if (snap.kingInCheckSq === sq) {
         sqEl.classList.add('sq-check');
@@ -4815,12 +5727,18 @@ function renderAccountControls() {
     if (dom.topbarProfileName) {
       dom.topbarProfileName.textContent = prof.username;
     }
+    if (dom.topbarProfileStreak) {
+      const streak = getEffectiveCurrentStreak();
+      dom.topbarProfileStreak.textContent = `🔥 ${streak}`;
+      dom.topbarProfileStreak.classList.toggle('hidden', streak <= 0);
+    }
     if (dom.topbarProfileElo) {
       dom.topbarProfileElo.textContent = String(eloVal);
     }
   }
   if (dom.guestNicknameGroup) {
-    const hideGuestNickname = state.setupMode === 'ranked' && verified;
+    const hideGuestNickname =
+      (state.setupMode === 'ranked' && verified) || state.setupMode === 'puzzles';
     dom.guestNicknameGroup.classList.toggle('hidden', hideGuestNickname);
   }
 }
@@ -4895,6 +5813,7 @@ function renderTopbarModeTabs() {
   const isAi = state.setupMode === 'ai';
   const isRanked = state.setupMode === 'ranked';
   const isP2p = state.setupMode === 'p2p';
+  const isPuzzles = state.setupMode === 'puzzles';
 
   dom.modeTabAi.classList.toggle('active', isAi);
   dom.modeTabAi.setAttribute('aria-selected', String(isAi));
@@ -4904,6 +5823,10 @@ function renderTopbarModeTabs() {
   }
   dom.modeTabP2p.classList.toggle('active', isP2p);
   dom.modeTabP2p.setAttribute('aria-selected', String(isP2p));
+  if (dom.modeTabPuzzles) {
+    dom.modeTabPuzzles.classList.toggle('active', isPuzzles);
+    dom.modeTabPuzzles.setAttribute('aria-selected', String(isPuzzles));
+  }
 
   const showRankedDot = Boolean(state.rankedSearching || (state.isRanked && state.matchActive));
   if (dom.rankedLiveDot) {
@@ -4913,12 +5836,19 @@ function renderTopbarModeTabs() {
   const showLiveDot = Boolean(state.p2pConnected || state.p2pHostingWaiting);
   dom.p2pLiveDot.classList.toggle('hidden', !showLiveDot);
 
+  if (dom.puzzlesLiveDot) {
+    dom.puzzlesLiveDot.classList.toggle('hidden', !state.puzzle.rushActive);
+  }
+
   dom.setupAiControls.classList.toggle('hidden', !isAi);
   dom.setupAiFooter.classList.toggle('hidden', !isAi);
   if (dom.setupRankedControls) {
     dom.setupRankedControls.classList.toggle('hidden', !isRanked);
   }
   dom.setupP2pControls.classList.toggle('hidden', !isP2p);
+  if (dom.setupPuzzlesControls) {
+    dom.setupPuzzlesControls.classList.toggle('hidden', !isPuzzles);
+  }
 }
 
 function renderP2PLobby() {
@@ -5073,6 +6003,28 @@ function renderPlayerCards() {
 
     const isOpponent = color !== state.playerColor;
     const sideLabel = color === 'w' ? 'White' : 'Black';
+
+    if (state.isPuzzleMode) {
+      const puz = state.puzzle.activePuzzle;
+      if (isOpponent) {
+        return {
+          avatar: state.puzzle.subMode === 'rush' ? '⚡' : 'PZ',
+          avatarClass: 'avatar-ai',
+          isAi: false,
+          name: state.puzzle.subMode === 'rush' ? 'Puzzle Rush' : 'Daily Puzzle',
+          badge: puz ? `${puz.rating} ELO` : 'Tactics',
+          subtle: false
+        };
+      }
+      return {
+        avatar: getPlayerAvatarInitials(),
+        avatarClass: 'avatar-human',
+        isAi: false,
+        name: getPlayerNickname(),
+        badge: `${sideLabel} • ${getEffectivePuzzleRating()} ELO`,
+        subtle: false
+      };
+    }
 
     if (isOpponent && showRankedOpponent) {
       if (state.isRanked && (state.matchActive || state.moveRecords.length > 0 || state.gameOver)) {
@@ -5243,11 +6195,64 @@ function renderClocks() {
   updateClockEl(dom.clockBottom, bottomColor);
 }
 
+function getOpeningForPly(ply) {
+  const count = Math.max(0, Math.min(state.moveRecords.length, Number(ply) || 0));
+  if (count === 0) return null;
+  const sans = state.moveRecords.slice(0, count).map((m) => m.san);
+  if (typeof detectOpeningWithEco === 'function') {
+    return detectOpeningWithEco(sans);
+  }
+  const fallbackName = detectOpening(sans);
+  return fallbackName ? { eco: '', name: fallbackName, matchedPlies: count } : null;
+}
+
+function getDeepestOpeningForFullGame() {
+  return getOpeningForPly(state.moveRecords.length);
+}
+
+async function loadOfflineEcoOpenings() {
+  if (typeof fetch !== 'function' || typeof setEcoOpeningsMap !== 'function') return;
+  try {
+    const resp = await fetch('./data/eco_openings.json', { cache: 'force-cache' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    setEcoOpeningsMap(data);
+    renderOpeningBanner();
+    renderLiveHeader();
+    if (state.activeTab === 'analysis') {
+      renderAnalysisPanel();
+    }
+  } catch (err) {
+    console.warn('Offline ECO dataset load skipped:', err);
+  }
+}
+
+function renderOpeningBanner() {
+  if (!dom.openingExplorerBanner || !dom.openingEcoCode || !dom.openingEcoName) return;
+  const opening = getOpeningForPly(state.viewPly);
+  if (opening && opening.name) {
+    dom.openingExplorerBanner.classList.add('has-opening');
+    dom.openingEcoCode.textContent = opening.eco || 'BOOK';
+    dom.openingEcoName.textContent = opening.name;
+    dom.openingEcoName.title = opening.eco ? `${opening.eco}: ${opening.name}` : opening.name;
+  } else {
+    dom.openingExplorerBanner.classList.remove('has-opening');
+    dom.openingEcoCode.textContent = 'ECO';
+    dom.openingEcoName.textContent =
+      state.viewPly === 0 ? 'Starting Position' : 'Unclassified Opening';
+    dom.openingEcoName.title = dom.openingEcoName.textContent;
+  }
+}
+
 function renderLiveHeader() {
-  const sans = state.moveRecords.slice(0, state.viewPly).map((m) => m.san);
-  const opening = detectOpening(sans);
-  dom.liveOpeningLabel.textContent =
-    opening || (state.moveRecords.length === 0 ? 'Starting Position' : 'Standard Match');
+  const opening = getOpeningForPly(state.viewPly);
+  dom.liveOpeningLabel.textContent = opening
+    ? opening.eco
+      ? `${opening.eco} • ${opening.name}`
+      : opening.name
+    : state.moveRecords.length === 0
+      ? 'Starting Position'
+      : 'Standard Match';
 
   if (state.gameOver) {
     dom.liveTurnBadge.textContent = state.gameOver.subtitle;
@@ -5302,7 +6307,10 @@ function renderLiveHeader() {
         : 'Offer Draw';
   }
 
-  const showLiveRematch = Boolean(state.isMultiplayer && state.gameOver && state.p2pConnected);
+  const showLiveRematch = Boolean(
+    state.gameOver &&
+      ((state.isMultiplayer && state.p2pConnected) || (state.isRanked && state.rankedMatchId))
+  );
   dom.btnLiveRematch.classList.toggle('hidden', !showLiveRematch);
   if (showLiveRematch) {
     dom.btnLiveRematch.disabled = state.rematchOfferSent;
@@ -5384,6 +6392,9 @@ function renderAnalysisPanel() {
   if (state.isSampleGame) {
     dom.accWhiteLabel.textContent = 'Morphy (W)';
     dom.accBlackLabel.textContent = 'Duke & Count (B)';
+  } else if (state.historyReviewMatchMeta) {
+    dom.accWhiteLabel.textContent = `${state.historyReviewMatchMeta.whiteName} (W)`;
+    dom.accBlackLabel.textContent = `${state.historyReviewMatchMeta.blackName} (B)`;
   } else if (state.playerColor === 'w') {
     dom.accWhiteLabel.textContent = `${nick} (W)`;
     dom.accBlackLabel.textContent = `${oppName} (B)`;
@@ -5394,16 +6405,19 @@ function renderAnalysisPanel() {
 
   const matchHeaderPrefix = state.isSampleGame
     ? 'Morphy vs. Duke & Count'
-    : state.playerColor === 'w'
-      ? `${nick} vs. ${oppName}`
-      : `${oppName} vs. ${nick}`;
+    : state.historyReviewMatchMeta
+      ? `${state.historyReviewMatchMeta.whiteName} vs. ${state.historyReviewMatchMeta.blackName}`
+      : state.playerColor === 'w'
+        ? `${nick} vs. ${oppName}`
+        : `${oppName} vs. ${nick}`;
 
   if (!state.analysisResult) {
     // Still running local Stockfish WASM MultiPV-2 analysis
     dom.analysisProgressCard.classList.toggle('hidden', !state.analysisRunning);
-    const op = detectOpening(state.moveRecords.map((m) => m.san));
-    dom.reviewOpeningName.textContent = op
-      ? `${matchHeaderPrefix} • ${op}`
+    const op = getDeepestOpeningForFullGame();
+    const opLabel = op ? (op.eco ? `${op.eco} ${op.name}` : op.name) : null;
+    dom.reviewOpeningName.textContent = opLabel
+      ? `${matchHeaderPrefix} • ${opLabel}`
       : `${matchHeaderPrefix} • Stockfish WASM Analysis...`;
     dom.coachTitle.textContent = 'Running Stockfish WASM Review...';
     dom.coachDetail.textContent =
@@ -5431,8 +6445,12 @@ function renderAnalysisPanel() {
     stats && stats.avgDepth > 0
       ? `Stockfish WASM • avg d${stats.avgDepth}`
       : 'Stockfish WASM MultiPV 2';
-  dom.reviewOpeningName.textContent = res.openingName
-    ? `${matchHeaderPrefix} • ${res.openingName} • ${engineTag}`
+  const liveOp = getDeepestOpeningForFullGame();
+  const ecoCode = res.openingEco || liveOp?.eco || '';
+  const opName = res.openingName || liveOp?.name || '';
+  const opTag = opName ? (ecoCode ? `${ecoCode} ${opName}` : opName) : '';
+  dom.reviewOpeningName.textContent = opTag
+    ? `${matchHeaderPrefix} • ${opTag} • ${engineTag}`
     : `${matchHeaderPrefix} • ${engineTag}`;
 
   renderClassificationBreakdown(res.summary);
@@ -5846,6 +6864,37 @@ function bindUiControls() {
   dom.modeTabP2p.addEventListener('click', () =>
     switchSetupMode('p2p', { openSetupTab: true })
   );
+  if (dom.modeTabPuzzles) {
+    dom.modeTabPuzzles.addEventListener('click', () =>
+      switchSetupMode('puzzles', { openSetupTab: true })
+    );
+  }
+
+  // Tactical Puzzles controls (Daily Puzzle & 3-Minute Puzzle Rush)
+  if (dom.puzzleSubtabDaily) {
+    dom.puzzleSubtabDaily.addEventListener('click', () => switchPuzzleSubMode('daily'));
+  }
+  if (dom.puzzleSubtabRush) {
+    dom.puzzleSubtabRush.addEventListener('click', () => switchPuzzleSubMode('rush'));
+  }
+  if (dom.btnPuzzleHint) {
+    dom.btnPuzzleHint.addEventListener('click', showPuzzleHint);
+  }
+  if (dom.btnPuzzleSolution) {
+    dom.btnPuzzleSolution.addEventListener('click', playPuzzleSolution);
+  }
+  if (dom.btnPuzzleRetry) {
+    dom.btnPuzzleRetry.addEventListener('click', retryCurrentDailyPuzzle);
+  }
+  if (dom.btnPuzzleNextRandom) {
+    dom.btnPuzzleNextRandom.addEventListener('click', loadNextRandomPracticePuzzle);
+  }
+  if (dom.btnRushStart) {
+    dom.btnRushStart.addEventListener('click', startPuzzleRush);
+  }
+  if (dom.btnRushStop) {
+    dom.btnRushStop.addEventListener('click', () => finishPuzzleRush('ended'));
+  }
 
   // Supabase Account & Auth / Profile Modal controls
   if (dom.btnOpenAuth) {
@@ -5902,8 +6951,13 @@ function bindUiControls() {
       if (!ranked) return;
       dom.btnRefreshProfile.disabled = true;
       try {
-        await ranked.refreshProfile();
-        renderProfileModal();
+        const viewId = state.profileView?.userId || state.authUser?.id;
+        if (viewId) {
+          await openPlayerProfileModal(viewId, state.profileView?.profile);
+        } else {
+          await ranked.refreshProfile();
+          renderProfileModal();
+        }
         renderAccountControls();
         renderRankedLobby();
       } finally {
@@ -5913,6 +6967,29 @@ function bindUiControls() {
   }
   if (dom.btnSignOut) {
     dom.btnSignOut.addEventListener('click', handleSignOutClick);
+  }
+
+  // In-Game Quick Chat & Reactions controls
+  if (dom.btnChatToggle) {
+    dom.btnChatToggle.addEventListener('click', toggleQuickChatWidget);
+  }
+  if (dom.quickReactionsRow) {
+    dom.quickReactionsRow.addEventListener('click', (e) => {
+      const btn = e.target.closest('.quick-reaction-pill');
+      if (!btn || !btn.dataset.reaction) return;
+      sendQuickChatMessage(btn.dataset.reaction, true);
+    });
+  }
+  if (dom.chatInputForm) {
+    dom.chatInputForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!dom.chatTextInput) return;
+      const text = dom.chatTextInput.value;
+      if (text && text.trim()) {
+        sendQuickChatMessage(text, false);
+        dom.chatTextInput.value = '';
+      }
+    });
   }
 
   // Ranked ELO Matchmaking & Top-15 Leaderboard Controls
@@ -6184,6 +7261,9 @@ function bindUiControls() {
     if (ranked && state.rankedSearching) {
       ranked.cancelMatchmaking({ silent: true });
     }
+    if (ranked && state.isRanked) {
+      ranked.leaveActiveMatchChannel();
+    }
   });
 
   // Game Review navigation & Advantage Graph scrubbing
@@ -6228,8 +7308,16 @@ function bindUiControls() {
       }
     }
 
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const activeEl = document.activeElement;
+    const tag = activeEl?.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      activeEl?.isContentEditable
+    ) {
+      return;
+    }
 
     if (e.key === 'Escape') {
       if (state.drag.active) {
@@ -6254,6 +7342,8 @@ function bindUiControls() {
       return;
     }
 
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       setViewPly(state.viewPly - 1, true);
@@ -6267,6 +7357,7 @@ function bindUiControls() {
       e.preventDefault();
       setViewPly(state.positions.length - 1, true);
     } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
       state.orientation = state.orientation === 'w' ? 'b' : 'w';
       renderAll();
     } else if (e.key === 'm' || e.key === 'M') {
@@ -6276,16 +7367,800 @@ function bindUiControls() {
   });
 }
 
+/* ==========================================================================
+   Daily Puzzle, 3-Minute Puzzle Rush, Daily Streak & Profile Badges Engine
+   ========================================================================== */
+
+let puzzleAnimTimerId = null;
+let puzzleRushTimerId = null;
+
+function clearPuzzleTimers() {
+  if (puzzleAnimTimerId !== null) {
+    clearTimeout(puzzleAnimTimerId);
+    puzzleAnimTimerId = null;
+  }
+}
+
+function stopPuzzleRushTimer() {
+  if (puzzleRushTimerId !== null) {
+    clearInterval(puzzleRushTimerId);
+    puzzleRushTimerId = null;
+  }
+}
+
+function getDailyPuzzleForUtcDate(list, utcDateStr = getUtcDateString()) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  // Deterministic FNV-1a hash of YYYY-MM-DD so every player gets the exact same Daily Puzzle
+  let h = 2166136261;
+  for (let i = 0; i < utcDateStr.length; i++) {
+    h ^= utcDateStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const idx = (h >>> 0) % list.length;
+  return list[idx];
+}
+
+function pickPuzzleNearRating(list, targetRating, excludeIds = new Set()) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  let candidates = list.filter(
+    (p) => !excludeIds.has(p.id) && Math.abs(p.rating - targetRating) <= 130
+  );
+  if (candidates.length === 0) {
+    candidates = list.filter((p) => !excludeIds.has(p.id));
+  }
+  if (candidates.length === 0) {
+    candidates = list;
+  }
+  candidates.sort((a, b) => Math.abs(a.rating - targetRating) - Math.abs(b.rating - targetRating));
+  const poolSize = Math.min(candidates.length, 10);
+  return candidates[Math.floor(Math.random() * poolSize)];
+}
+
+async function loadOfflinePuzzles() {
+  if (state.puzzle.loaded && state.puzzle.list.length > 0) return state.puzzle.list;
+  if (state.puzzle.loading || typeof fetch !== 'function') return state.puzzle.list;
+  state.puzzle.loading = true;
+  try {
+    const resp = await fetch('./data/puzzles.json', { cache: 'force-cache' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (Array.isArray(data) && data.length > 0) {
+      state.puzzle.list = data;
+      state.puzzle.loaded = true;
+    }
+  } catch (err) {
+    console.warn('Offline puzzles dataset load warning:', err);
+  } finally {
+    state.puzzle.loading = false;
+    if (state.isPuzzleMode && !state.puzzle.activePuzzle && state.puzzle.list.length > 0) {
+      loadDailyPuzzle();
+    }
+    renderPuzzlesPanel();
+  }
+  return state.puzzle.list;
+}
+
+async function recordUserDailyActivity() {
+  const todayUtc = getUtcDateString();
+  const nextLocal = computeNextDailyStreak(
+    state.localStats.current_streak,
+    state.localStats.last_active_date,
+    todayUtc
+  );
+  state.localStats.current_streak = nextLocal.current_streak;
+  state.localStats.last_active_date = nextLocal.last_active_date;
+  saveLocalPuzzleAndStreakStats();
+
+  if (ranked && state.authVerified) {
+    try {
+      await ranked.recordDailyActivity(todayUtc);
+    } catch {
+      // Non-fatal
+    }
+  }
+  renderAccountControls();
+  renderPuzzlesPanel();
+  renderProfileModal();
+}
+
+async function unlockAchievementBadges(badgeIds = []) {
+  if (!Array.isArray(badgeIds) || badgeIds.length === 0) return [];
+  const existingLocal = new Set(state.localStats.badges || []);
+  const newlyLocal = [];
+  for (const id of badgeIds) {
+    if (id && !existingLocal.has(id)) {
+      existingLocal.add(id);
+      newlyLocal.push(id);
+    }
+  }
+  if (newlyLocal.length > 0) {
+    state.localStats.badges = Array.from(existingLocal);
+    saveLocalPuzzleAndStreakStats();
+  }
+
+  let newlyRemote = [];
+  if (ranked && state.authVerified) {
+    try {
+      newlyRemote = await ranked.unlockBadges(badgeIds);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const newlyUnlocked = Array.from(new Set([...newlyLocal, ...newlyRemote]));
+  if (newlyUnlocked.length > 0) {
+    const names = newlyUnlocked
+      .map((id) => {
+        const def = BADGE_DEFINITIONS.find((b) => b.id === id);
+        return def ? `${def.icon} ${def.label}` : id;
+      })
+      .join(', ');
+    showTemporaryP2PInfoAlert(`Achievement Unlocked: ${names}!`);
+    renderProfileModal();
+  }
+  return newlyUnlocked;
+}
+
+async function enterPuzzleMode(subMode = 'daily') {
+  clearPuzzleTimers();
+  stopPuzzleRushTimer();
+  state.isPuzzleMode = true;
+  state.puzzle.subMode = subMode === 'rush' ? 'rush' : 'daily';
+  state.puzzle.rushActive = false;
+  state.matchActive = false;
+  state.gameOver = null;
+  state.isSampleGame = false;
+  state.aiThinking = false;
+  clearPremoveQueue({ render: false, playSound: false });
+  stopClockLoop();
+  engine.abortActiveTasks();
+  dom.gameoverOverlay.classList.add('hidden');
+
+  await loadOfflinePuzzles();
+
+  if (state.puzzle.subMode === 'daily') {
+    loadDailyPuzzle();
+  } else {
+    state.puzzle.activePuzzle = null;
+    state.puzzle.feedback = null;
+    renderAll();
+  }
+}
+
+function exitPuzzleMode({ restoreDefaultBoard = true } = {}) {
+  clearPuzzleTimers();
+  stopPuzzleRushTimer();
+  state.isPuzzleMode = false;
+  state.puzzle.rushActive = false;
+  state.puzzle.awaitingSetupAnim = false;
+  state.puzzle.awaitingReplyAnim = false;
+  state.puzzle.hintSquare = null;
+  if (restoreDefaultBoard) {
+    resetBoardState({
+      playerColor: 'w',
+      level: state.setupLevel,
+      seconds: state.setupSeconds,
+      increment: state.setupIncrement,
+      startActive: false
+    });
+  }
+}
+
+function switchPuzzleSubMode(subMode) {
+  const next = subMode === 'rush' ? 'rush' : 'daily';
+  if (state.puzzle.rushActive && next !== 'rush') {
+    finishPuzzleRush('ended');
+  }
+  state.puzzle.subMode = next;
+  state.puzzle.feedback = null;
+  state.puzzle.hintSquare = null;
+  if (next === 'daily') {
+    loadDailyPuzzle();
+  } else {
+    renderAll();
+  }
+}
+
+function loadPuzzleIntoBoard(puzzle, { isDailySlot = false, setupDelayMs = 340 } = {}) {
+  clearPuzzleTimers();
+  if (!puzzle || !puzzle.fen || !Array.isArray(puzzle.moves) || puzzle.moves.length < 2) {
+    return;
+  }
+
+  let chessInit;
+  try {
+    chessInit = new Chess(puzzle.fen);
+  } catch {
+    return;
+  }
+
+  // moves[0] is the opponent's setup move -> player's color is the opposite of fen's initial turn
+  const setupColor = chessInit.turn();
+  const playerColor = setupColor === 'w' ? 'b' : 'w';
+
+  state.chess = chessInit;
+  state.playerColor = playerColor;
+  state.orientation = playerColor;
+  state.selectedSquare = null;
+  state.legalTargetsFromSelected = [];
+  state.customArrows = [];
+  state.promotionPending = null;
+  state.positions = [createPositionSnapshot(state.chess, 0, null)];
+  state.moveRecords = [];
+  state.viewPly = 0;
+
+  state.puzzle.activePuzzle = puzzle;
+  state.puzzle.isDailySlot = isDailySlot;
+  state.puzzle.stepIndex = 0;
+  state.puzzle.solved = false;
+  state.puzzle.failed = false;
+  state.puzzle.failedOnThisPuzzle = false;
+  state.puzzle.hintSquare = null;
+  state.puzzle.awaitingSetupAnim = true;
+  state.puzzle.awaitingReplyAnim = false;
+  if (!state.puzzle.rushActive) {
+    state.puzzle.feedback = null;
+  }
+
+  renderAll();
+
+  const applySetupMove = () => {
+    puzzleAnimTimerId = null;
+    if (!state.isPuzzleMode || state.puzzle.activePuzzle !== puzzle) return;
+    const rawUci = puzzle.moves[0];
+    const uci = normalizeStandardUciMove(state.chess.fen(), rawUci) || rawUci;
+    const mv = state.chess.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.length > 4 ? uci[4] : undefined
+    });
+    if (mv) {
+      const snap = createPositionSnapshot(state.chess, 1, { from: mv.from, to: mv.to });
+      state.positions.push(snap);
+      state.moveRecords.push({
+        ply: 1,
+        moveNumber: 1,
+        color: mv.color,
+        san: mv.san,
+        uci: `${mv.from}${mv.to}${mv.promotion || ''}`,
+        from: mv.from,
+        to: mv.to,
+        piece: mv.piece,
+        captured: mv.captured || null,
+        promotion: mv.promotion || null
+      });
+      state.viewPly = state.positions.length - 1;
+      audio.playForMove(mv, { inCheck: snap.inCheck, isGameOver: false });
+    }
+    state.puzzle.stepIndex = 1;
+    state.puzzle.awaitingSetupAnim = false;
+    renderAll();
+  };
+
+  if (setupDelayMs <= 0) {
+    applySetupMove();
+  } else {
+    puzzleAnimTimerId = setTimeout(applySetupMove, setupDelayMs);
+  }
+}
+
+function loadDailyPuzzle() {
+  if (!state.puzzle.list.length) return;
+  const todayUtc = getUtcDateString();
+  const daily = getDailyPuzzleForUtcDate(state.puzzle.list, todayUtc);
+  if (daily) {
+    loadPuzzleIntoBoard(daily, { isDailySlot: true });
+  }
+}
+
+function retryCurrentDailyPuzzle() {
+  if (!state.puzzle.activePuzzle) {
+    loadDailyPuzzle();
+    return;
+  }
+  loadPuzzleIntoBoard(state.puzzle.activePuzzle, {
+    isDailySlot: state.puzzle.isDailySlot
+  });
+}
+
+function loadNextRandomPracticePuzzle() {
+  if (!state.puzzle.list.length) return;
+  const myRating = getEffectivePuzzleRating();
+  const exclude = new Set(state.puzzle.activePuzzle ? [state.puzzle.activePuzzle.id] : []);
+  const next = pickPuzzleNearRating(state.puzzle.list, myRating, exclude);
+  if (next) {
+    loadPuzzleIntoBoard(next, { isDailySlot: false });
+  }
+}
+
+function showPuzzleHint() {
+  const p = state.puzzle;
+  if (!p.activePuzzle || p.solved || p.awaitingSetupAnim || p.awaitingReplyAnim) return;
+  const expectedRaw = p.activePuzzle.moves[p.stepIndex];
+  if (!expectedRaw || expectedRaw.length < 4) return;
+  const uci = normalizeStandardUciMove(state.chess.fen(), expectedRaw) || expectedRaw;
+  p.hintSquare = uci.slice(0, 2);
+  p.feedback = {
+    type: 'hint',
+    text: `Hint: Look closely at the piece on ${p.hintSquare.toUpperCase()}!`
+  };
+  renderAll();
+}
+
+function playPuzzleSolution() {
+  const p = state.puzzle;
+  if (!p.activePuzzle || p.solved || p.awaitingSetupAnim || p.awaitingReplyAnim) return;
+  p.failedOnThisPuzzle = true;
+  p.hintSquare = null;
+  p.awaitingReplyAnim = true;
+
+  const playStep = () => {
+    puzzleAnimTimerId = null;
+    if (!state.isPuzzleMode || !p.activePuzzle) return;
+    if (p.stepIndex >= p.activePuzzle.moves.length) {
+      p.awaitingReplyAnim = false;
+      p.failed = true;
+      p.feedback = { type: 'hint', text: 'Solution revealed — click Retry or Next Tactic!' };
+      renderAll();
+      return;
+    }
+    const rawUci = p.activePuzzle.moves[p.stepIndex];
+    const uci = normalizeStandardUciMove(state.chess.fen(), rawUci) || rawUci;
+    const mv = state.chess.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.length > 4 ? uci[4] : undefined
+    });
+    if (mv) {
+      const ply = state.positions.length;
+      const snap = createPositionSnapshot(state.chess, ply, { from: mv.from, to: mv.to });
+      state.positions.push(snap);
+      state.moveRecords.push({
+        ply,
+        moveNumber: Math.ceil(ply / 2),
+        color: mv.color,
+        san: mv.san,
+        uci: `${mv.from}${mv.to}${mv.promotion || ''}`,
+        from: mv.from,
+        to: mv.to,
+        piece: mv.piece
+      });
+      state.viewPly = state.positions.length - 1;
+      audio.playForMove(mv, { inCheck: snap.inCheck, isGameOver: false });
+    }
+    p.stepIndex++;
+    renderAll();
+    puzzleAnimTimerId = setTimeout(playStep, 420);
+  };
+  playStep();
+}
+
+async function handlePuzzlePlayerMove(fromSq, toSq, promotion) {
+  const p = state.puzzle;
+  const active = p.activePuzzle;
+  if (!active || p.solved || p.failed || p.awaitingSetupAnim || p.awaitingReplyAnim) return;
+
+  const expectedRaw = active.moves[p.stepIndex];
+  if (!expectedRaw) return;
+  const expectedUci = normalizeStandardUciMove(state.chess.fen(), expectedRaw) || expectedRaw;
+  const playedUci = `${fromSq}${toSq}${promotion || ''}`;
+
+  // Validate move legality via chess.js first
+  const testChess = new Chess(state.chess.fen());
+  const testMove = testChess.move({ from: fromSq, to: toSq, promotion: promotion || undefined });
+  if (!testMove) return;
+
+  const isInstantMateAccepted = testChess.isCheckmate();
+  const isCorrect = playedUci === expectedUci || isInstantMateAccepted;
+
+  state.selectedSquare = null;
+  state.legalTargetsFromSelected = [];
+  p.hintSquare = null;
+
+  if (!isCorrect) {
+    audio.playPremoveCancel();
+    p.failedOnThisPuzzle = true;
+
+    if (p.subMode === 'rush' && p.rushActive) {
+      p.rushStrikes++;
+      p.rushHistory.push({ id: active.id, rating: active.rating, ok: false });
+      p.failed = true;
+      p.feedback = {
+        type: 'error',
+        text: `✗ Strike ${p.rushStrikes} / 3!`
+      };
+      renderAll();
+
+      if (p.rushStrikes >= 3) {
+        finishPuzzleRush('strikes');
+      } else {
+        puzzleAnimTimerId = setTimeout(() => {
+          puzzleAnimTimerId = null;
+          if (state.isPuzzleMode && state.puzzle.rushActive) {
+            loadNextRushPuzzle();
+          }
+        }, 520);
+      }
+      return;
+    }
+
+    // Daily / Practice Puzzle wrong move: keep position intact so player can retry
+    p.feedback = {
+      type: 'error',
+      text: `Not quite (${testMove.san}) — try another tactical move!`
+    };
+    renderAll();
+    return;
+  }
+
+  // CORRECT MOVE -> commit to puzzle board
+  const mv = state.chess.move({ from: fromSq, to: toSq, promotion: promotion || undefined });
+  const ply = state.positions.length;
+  const snap = createPositionSnapshot(state.chess, ply, { from: mv.from, to: mv.to });
+  state.positions.push(snap);
+  state.moveRecords.push({
+    ply,
+    moveNumber: Math.ceil(ply / 2),
+    color: mv.color,
+    san: mv.san,
+    uci: `${mv.from}${mv.to}${mv.promotion || ''}`,
+    from: mv.from,
+    to: mv.to,
+    piece: mv.piece
+  });
+  state.viewPly = state.positions.length - 1;
+  p.stepIndex++;
+
+  const puzzleComplete = isInstantMateAccepted || p.stepIndex >= active.moves.length;
+
+  if (puzzleComplete) {
+    p.solved = true;
+    audio.playGameOver('win');
+
+    if (p.subMode === 'rush' && p.rushActive) {
+      p.rushScore++;
+      p.rushHistory.push({ id: active.id, rating: active.rating, ok: true });
+      const bump = p.rushScore < 5 ? 65 : p.rushScore < 12 ? 90 : 115;
+      p.rushCurrentTargetRating = Math.min(2400, p.rushCurrentTargetRating + bump);
+      p.feedback = {
+        type: 'success',
+        text: `✓ Solved! Score: ${p.rushScore} (next ~${p.rushCurrentTargetRating} ELO)`
+      };
+      renderAll();
+      puzzleAnimTimerId = setTimeout(() => {
+        puzzleAnimTimerId = null;
+        if (state.isPuzzleMode && state.puzzle.rushActive) {
+          loadNextRushPuzzle();
+        }
+      }, 420);
+      return;
+    }
+
+    // Daily / Rated Puzzle solved! Calculate ELO rating change & persist to Supabase profiles.puzzle_rating
+    const todayUtc = getUtcDateString();
+    const alreadyScoredDailyToday =
+      p.isDailySlot && state.localStats.daily_completed_date === todayUtc;
+    const myPrevRating = getEffectivePuzzleRating();
+    const calc = calculatePuzzleRatingChange(myPrevRating, active.rating, !p.failedOnThisPuzzle);
+
+    if (!alreadyScoredDailyToday) {
+      if (p.isDailySlot) {
+        state.localStats.daily_completed_date = todayUtc;
+      }
+      state.localStats.puzzle_rating = calc.ratingAfter;
+      const nextStreak = computeNextDailyStreak(
+        state.localStats.current_streak,
+        state.localStats.last_active_date,
+        todayUtc
+      );
+      state.localStats.current_streak = nextStreak.current_streak;
+      state.localStats.last_active_date = nextStreak.last_active_date;
+      saveLocalPuzzleAndStreakStats();
+
+      const sign = calc.delta >= 0 ? '+' : '';
+      p.feedback = {
+        type: 'success',
+        text: `✓ Puzzle Solved! Puzzle ELO: ${calc.ratingBefore} → ${calc.ratingAfter} (${sign}${calc.delta})`
+      };
+
+      if (ranked && state.authVerified) {
+        ranked
+          .updatePuzzleStats({
+            newPuzzleRating: calc.ratingAfter,
+            markDailyActive: true,
+            todayUtcStr: todayUtc
+          })
+          .then(() => {
+            renderAccountControls();
+            renderPuzzlesPanel();
+            renderProfileModal();
+          })
+          .catch(() => {});
+      }
+    } else {
+      p.feedback = {
+        type: 'success',
+        text: '✓ Daily Puzzle Solved! (Already rated today — try Next Tactic!)'
+      };
+    }
+
+    renderAll();
+    return;
+  }
+
+  // More moves remain in this puzzle -> animate opponent's reply automatically!
+  audio.playForMove(mv, { inCheck: snap.inCheck, isGameOver: false });
+  p.awaitingReplyAnim = true;
+  p.feedback = { type: 'success', text: `✓ ${mv.san}! Find the next move...` };
+  renderAll();
+
+  puzzleAnimTimerId = setTimeout(() => {
+    puzzleAnimTimerId = null;
+    if (!state.isPuzzleMode || state.puzzle.activePuzzle !== active) return;
+    const replyRaw = active.moves[p.stepIndex];
+    if (replyRaw) {
+      const replyUci = normalizeStandardUciMove(state.chess.fen(), replyRaw) || replyRaw;
+      const repMv = state.chess.move({
+        from: replyUci.slice(0, 2),
+        to: replyUci.slice(2, 4),
+        promotion: replyUci.length > 4 ? replyUci[4] : undefined
+      });
+      if (repMv) {
+        const rPly = state.positions.length;
+        const rSnap = createPositionSnapshot(state.chess, rPly, {
+          from: repMv.from,
+          to: repMv.to
+        });
+        state.positions.push(rSnap);
+        state.moveRecords.push({
+          ply: rPly,
+          moveNumber: Math.ceil(rPly / 2),
+          color: repMv.color,
+          san: repMv.san,
+          uci: `${repMv.from}${repMv.to}${repMv.promotion || ''}`,
+          from: repMv.from,
+          to: repMv.to,
+          piece: repMv.piece
+        });
+        state.viewPly = state.positions.length - 1;
+        audio.playForMove(repMv, { inCheck: rSnap.inCheck, isGameOver: false });
+      }
+      p.stepIndex++;
+    }
+    p.awaitingReplyAnim = false;
+    renderAll();
+  }, 300);
+}
+
+function loadNextRushPuzzle() {
+  const p = state.puzzle;
+  if (!p.list.length) return;
+  const next = pickPuzzleNearRating(p.list, p.rushCurrentTargetRating, p.rushUsedIds);
+  if (!next) return;
+  p.rushUsedIds.add(next.id);
+  loadPuzzleIntoBoard(next, { isDailySlot: false, setupDelayMs: 220 });
+}
+
+async function startPuzzleRush() {
+  audio.ensureContext();
+  await loadOfflinePuzzles();
+  if (!state.puzzle.list.length) return;
+
+  clearPuzzleTimers();
+  stopPuzzleRushTimer();
+
+  const p = state.puzzle;
+  state.isPuzzleMode = true;
+  p.subMode = 'rush';
+  p.rushActive = true;
+  p.rushScore = 0;
+  p.rushStrikes = 0;
+  p.rushRemainingMs = 180000; // 3:00
+  p.rushEndPerf = performance.now() + 180000;
+  p.rushCurrentTargetRating = 820;
+  p.rushUsedIds = new Set();
+  p.rushHistory = [];
+  p.feedback = { type: 'hint', text: '3-Minute Rush Started! Solve fast — 3 strikes ends the run.' };
+
+  audio.playGameStart();
+  loadNextRushPuzzle();
+
+  puzzleRushTimerId = setInterval(() => {
+    if (!state.isPuzzleMode || !state.puzzle.rushActive) {
+      stopPuzzleRushTimer();
+      return;
+    }
+    const rem = Math.max(0, state.puzzle.rushEndPerf - performance.now());
+    state.puzzle.rushRemainingMs = rem;
+    updateRushTimerDisplay();
+    if (rem <= 0) {
+      finishPuzzleRush('timeout');
+    }
+  }, 200);
+}
+
+async function finishPuzzleRush(reason = 'timeout') {
+  clearPuzzleTimers();
+  stopPuzzleRushTimer();
+  const p = state.puzzle;
+  if (!p.rushActive && reason !== 'strikes' && reason !== 'timeout') return;
+
+  p.rushActive = false;
+  const finalScore = p.rushScore;
+  const prevBest = getEffectiveRushBest();
+  const isNewRecord = finalScore > prevBest;
+  const todayUtc = getUtcDateString();
+
+  if (finalScore > state.localStats.puzzle_rush_best) {
+    state.localStats.puzzle_rush_best = finalScore;
+  }
+  if (finalScore > 0) {
+    const nextStreak = computeNextDailyStreak(
+      state.localStats.current_streak,
+      state.localStats.last_active_date,
+      todayUtc
+    );
+    state.localStats.current_streak = nextStreak.current_streak;
+    state.localStats.last_active_date = nextStreak.last_active_date;
+  }
+  if (finalScore >= 10) {
+    const bSet = new Set(state.localStats.badges || []);
+    bSet.add('puzzle_streak_10');
+    state.localStats.badges = Array.from(bSet);
+  }
+  saveLocalPuzzleAndStreakStats();
+
+  const reasonLabel =
+    reason === 'strikes' ? '3 Strikes!' : reason === 'timeout' ? "Time's Up!" : 'Run Ended';
+  p.feedback = {
+    type: finalScore > 0 ? 'success' : 'error',
+    text: `${reasonLabel} Final Score: ${finalScore}${isNewRecord ? ' 🏆 NEW HIGH SCORE!' : ''}`
+  };
+  audio.playGameOver(finalScore >= 5 ? 'win' : 'loss');
+
+  if (ranked && state.authVerified) {
+    try {
+      const res = await ranked.updatePuzzleStats({
+        puzzleRushScore: finalScore,
+        markDailyActive: finalScore > 0,
+        todayUtcStr: todayUtc
+      });
+      if (res && res.newlyUnlockedBadges && res.newlyUnlockedBadges.length > 0) {
+        showTemporaryP2PInfoAlert('Achievement Unlocked: ⚡ Rush 10+!');
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  renderAll();
+}
+
+function updateRushTimerDisplay() {
+  if (!dom.rushTimerDisplay) return;
+  const totalSec = Math.ceil(Math.max(0, state.puzzle.rushRemainingMs) / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, '0');
+  dom.rushTimerDisplay.textContent = `${mins}:${secs}`;
+  dom.rushTimerDisplay.classList.toggle('is-low', state.puzzle.rushActive && totalSec <= 20);
+}
+
+function renderPuzzlesPanel() {
+  if (!dom.setupPuzzlesControls) return;
+  const p = state.puzzle;
+  const isDaily = p.subMode !== 'rush';
+
+  if (dom.puzzleSubtabDaily) {
+    dom.puzzleSubtabDaily.classList.toggle('active', isDaily);
+    dom.puzzleSubtabDaily.setAttribute('aria-selected', String(isDaily));
+  }
+  if (dom.puzzleSubtabRush) {
+    dom.puzzleSubtabRush.classList.toggle('active', !isDaily);
+    dom.puzzleSubtabRush.setAttribute('aria-selected', String(!isDaily));
+  }
+  if (dom.puzzleDailyCard) dom.puzzleDailyCard.classList.toggle('hidden', !isDaily);
+  if (dom.puzzleRushCard) dom.puzzleRushCard.classList.toggle('hidden', isDaily);
+
+  if (dom.puzzleUserRating) dom.puzzleUserRating.textContent = String(getEffectivePuzzleRating());
+  if (dom.puzzleRushBest) dom.puzzleRushBest.textContent = String(getEffectiveRushBest());
+  if (dom.puzzleUserStreak) dom.puzzleUserStreak.textContent = `🔥 ${getEffectiveCurrentStreak()}`;
+
+  const active = p.activePuzzle;
+  const turnText = !active
+    ? 'Loading puzzles...'
+    : p.awaitingSetupAnim
+      ? 'Watch opponent move...'
+      : state.playerColor === 'w'
+        ? 'White to move — find the best tactic!'
+        : 'Black to move — find the best tactic!';
+
+  if (isDaily) {
+    if (dom.puzzleDailyTitle) {
+      dom.puzzleDailyTitle.textContent = p.isDailySlot ? 'Daily Puzzle' : 'Rated Tactic';
+    }
+    if (dom.puzzleDailyRatingPill) {
+      dom.puzzleDailyRatingPill.textContent = active ? `${active.rating} ELO` : '----';
+    }
+    if (dom.puzzleDailyTurnBadge) {
+      dom.puzzleDailyTurnBadge.textContent = turnText;
+    }
+    if (dom.puzzleDailyDate) {
+      dom.puzzleDailyDate.textContent = p.isDailySlot
+        ? `UTC ${getUtcDateString()}`
+        : active
+          ? `ID #${active.id}`
+          : '';
+    }
+    if (dom.puzzleDailyThemes) {
+      dom.puzzleDailyThemes.innerHTML = '';
+      const themes = active && Array.isArray(active.themes) ? active.themes.slice(0, 4) : [];
+      for (const th of themes) {
+        const chip = document.createElement('span');
+        chip.className = 'puzzle-theme-chip';
+        chip.textContent = th.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase());
+        dom.puzzleDailyThemes.appendChild(chip);
+      }
+    }
+    if (dom.puzzleDailyFeedback) {
+      if (p.feedback && p.feedback.text) {
+        dom.puzzleDailyFeedback.textContent = p.feedback.text;
+        dom.puzzleDailyFeedback.className = `puzzle-feedback-banner is-${p.feedback.type || 'hint'}`;
+      } else {
+        dom.puzzleDailyFeedback.className = 'puzzle-feedback-banner hidden';
+      }
+    }
+    if (dom.btnPuzzleHint) dom.btnPuzzleHint.disabled = !active || p.solved || p.failed;
+    if (dom.btnPuzzleSolution) dom.btnPuzzleSolution.disabled = !active || p.solved || p.failed;
+  } else {
+    updateRushTimerDisplay();
+    if (dom.rushScoreDisplay) dom.rushScoreDisplay.textContent = String(p.rushScore);
+    if (dom.rushLivesDisplay) {
+      const remLives = Math.max(0, 3 - p.rushStrikes);
+      dom.rushLivesDisplay.textContent = '❤️'.repeat(remLives) + '🖤'.repeat(3 - remLives);
+    }
+    if (dom.rushTurnBadge) {
+      dom.rushTurnBadge.textContent = p.rushActive ? turnText : 'Ready for 3-Minute Rush';
+    }
+    if (dom.rushCurrentRating) {
+      dom.rushCurrentRating.textContent = active
+        ? `${active.rating} ELO`
+        : `~${p.rushCurrentTargetRating} ELO`;
+    }
+    if (dom.rushFeedback) {
+      if (p.feedback && p.feedback.text) {
+        dom.rushFeedback.textContent = p.feedback.text;
+        dom.rushFeedback.className = `puzzle-feedback-banner is-${p.feedback.type || 'hint'}`;
+      } else {
+        dom.rushFeedback.className = 'puzzle-feedback-banner hidden';
+      }
+    }
+    if (dom.rushHistoryStrip) {
+      dom.rushHistoryStrip.innerHTML = '';
+      for (const item of p.rushHistory.slice(-18)) {
+        const pill = document.createElement('span');
+        pill.className = `rush-pill ${item.ok ? 'is-ok' : 'is-miss'}`;
+        pill.textContent = `${item.ok ? '✓' : '✗'} ${item.rating}`;
+        dom.rushHistoryStrip.appendChild(pill);
+      }
+    }
+    if (dom.btnRushStart) dom.btnRushStart.classList.toggle('hidden', p.rushActive);
+    if (dom.btnRushStop) dom.btnRushStop.classList.toggle('hidden', !p.rushActive);
+  }
+}
+
 function renderAll() {
   renderTopbarModeTabs();
   renderAccountControls();
   renderRankedLobby();
   renderLeaderboard();
+  renderPuzzlesPanel();
   renderP2PLobby();
   renderP2PAlertBar();
   renderBoard();
   renderEvalBar();
   renderPlayerCards();
+  renderOpeningBanner();
+  renderQuickChatWidget();
   renderLiveHeader();
   renderLiveMoveHistory();
   if (state.activeTab === 'analysis') {
@@ -6313,6 +8188,10 @@ function initApp() {
   setupBoardInteractions();
   bindUiControls();
   renderAll();
+
+  // Load offline ECO Opening Explorer & Tactical Puzzles datasets (non-blocking)
+  loadOfflineEcoOpenings();
+  loadOfflinePuzzles();
 
   // Initialize Supabase Auth & Ranked session listener (non-blocking)
   if (ranked) {

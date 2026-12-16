@@ -152,6 +152,132 @@ export function getProfileEloForCategory(profile, category = 'rapid') {
   return profile.elo_rapid ?? profile.rapid_elo ?? DEFAULT_STARTING_ELO;
 }
 
+export const BADGE_DEFINITIONS = [
+  {
+    id: 'first_brilliant',
+    label: 'Brilliant Tactician',
+    icon: '✨',
+    desc: 'Played your first Brilliant (!!) move in Post-Game Analysis',
+    tier: 'gold'
+  },
+  {
+    id: 'elo_1000',
+    label: '1000 ELO Club',
+    icon: '♟️',
+    desc: 'Reached 1000+ ELO in any ranked time control',
+    tier: 'purple'
+  },
+  {
+    id: 'elo_1500',
+    label: '1500 Master',
+    icon: '👑',
+    desc: 'Reached 1500+ ELO in any ranked time control',
+    tier: 'gold'
+  },
+  {
+    id: 'giant_slayer',
+    label: 'Giant Slayer',
+    icon: '⚔️',
+    desc: 'Defeated a ranked opponent rated ≥ 200 ELO higher',
+    tier: 'gold'
+  },
+  {
+    id: 'puzzle_streak_10',
+    label: 'Rush 10+',
+    icon: '⚡',
+    desc: 'Scored 10+ tactics in a single Puzzle Rush run',
+    tier: 'purple'
+  }
+];
+
+export function getUtcDateString(dateObj = new Date()) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Computes the next daily streak when a user completes a match or solves a puzzle:
+ * - Same UTC date as lastActiveDate -> retain current streak (at least 1)
+ * - Exactly 1 UTC day after lastActiveDate (yesterday) -> increment streak by 1
+ * - Missing or older than yesterday -> reset streak to 1
+ */
+export function computeNextDailyStreak(currentStreak, lastActiveDateStr, todayUtcStr = getUtcDateString()) {
+  const prev = Math.max(0, Math.round(Number(currentStreak) || 0));
+  const lastClean = lastActiveDateStr ? String(lastActiveDateStr).slice(0, 10) : null;
+  if (!lastClean) {
+    return { current_streak: 1, last_active_date: todayUtcStr, changed: true };
+  }
+  if (lastClean === todayUtcStr) {
+    const nextVal = Math.max(1, prev);
+    return { current_streak: nextVal, last_active_date: todayUtcStr, changed: nextVal !== prev };
+  }
+  const todayMs = Date.parse(`${todayUtcStr}T00:00:00Z`);
+  const lastMs = Date.parse(`${lastClean}T00:00:00Z`);
+  const diffDays = Number.isFinite(todayMs) && Number.isFinite(lastMs)
+    ? Math.round((todayMs - lastMs) / 86400000)
+    : 999;
+
+  if (diffDays === 1) {
+    return {
+      current_streak: Math.max(1, prev) + 1,
+      last_active_date: todayUtcStr,
+      changed: true
+    };
+  }
+  if (diffDays < 0) {
+    return { current_streak: Math.max(1, prev), last_active_date: lastClean, changed: false };
+  }
+  return { current_streak: 1, last_active_date: todayUtcStr, changed: true };
+}
+
+/**
+ * Computes ELO change for solving/failing a rated Daily Puzzle (K = 32).
+ */
+export function calculatePuzzleRatingChange(myRating, puzzleRating, solved, kFactor = 32) {
+  const rMe = Number.isFinite(Number(myRating)) ? Math.round(Number(myRating)) : DEFAULT_STARTING_ELO;
+  const rPuz = Number.isFinite(Number(puzzleRating)) ? Math.round(Number(puzzleRating)) : 1200;
+  const expected = 1 / (1 + Math.pow(10, (rPuz - rMe) / 400));
+  const actual = solved ? 1 : 0;
+  const delta = Math.round(kFactor * (actual - expected));
+  const newRating = Math.max(400, rMe + delta);
+  return { ratingBefore: rMe, ratingAfter: newRating, delta };
+}
+
+/**
+ * Reconstructs a clean PGN string from a `matches` row's `moves` JSON array when `pgn` column is absent.
+ */
+export function buildPgnFromMatchRow(row) {
+  if (row && typeof row.pgn === 'string' && row.pgn.trim().length > 0) {
+    return row.pgn.trim();
+  }
+  const moves = Array.isArray(row?.moves) ? row.moves : [];
+  if (moves.length === 0) return '';
+  const headers = [];
+  if (row?.white_username) headers.push(`[White "${String(row.white_username).replace(/"/g, '')}"]`);
+  if (row?.black_username) headers.push(`[Black "${String(row.black_username).replace(/"/g, '')}"]`);
+  if (row?.eco_code) headers.push(`[ECO "${String(row.eco_code).replace(/"/g, '')}"]`);
+  if (row?.opening_name) headers.push(`[Opening "${String(row.opening_name).replace(/"/g, '')}"]`);
+  const resultTag = row?.winner === 'w' ? '1-0' : row?.winner === 'b' ? '0-1' : '1/2-1/2';
+  headers.push(`[Result "${resultTag}"]`);
+
+  const tokens = [];
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    const san = typeof m === 'string' ? m : m?.san;
+    if (!san) continue;
+    if (i % 2 === 0) {
+      tokens.push(`${Math.floor(i / 2) + 1}. ${san}`);
+    } else {
+      tokens.push(san);
+    }
+  }
+  tokens.push(resultTag);
+  return `${headers.join('\n')}\n\n${tokens.join(' ')}`;
+}
+
 export function normalizeProfileRow(row, fallbackUsername = 'Player') {
   if (!row || typeof row !== 'object') {
     return {
@@ -164,6 +290,11 @@ export function normalizeProfileRow(row, fallbackUsername = 'Player') {
       wins: 0,
       losses: 0,
       draws: 0,
+      puzzle_rating: DEFAULT_STARTING_ELO,
+      puzzle_rush_best: 0,
+      current_streak: 0,
+      last_active_date: null,
+      badges: [],
       _rawKeys: []
     };
   }
@@ -184,6 +315,32 @@ export function normalizeProfileRow(row, fallbackUsername = 'Player') {
     typeof row.games_played === 'number' && Number.isFinite(row.games_played)
       ? Math.max(0, Math.round(row.games_played))
       : wins + losses + draws;
+  const puzzleRating =
+    typeof row.puzzle_rating === 'number' && Number.isFinite(row.puzzle_rating)
+      ? Math.max(400, Math.round(row.puzzle_rating))
+      : DEFAULT_STARTING_ELO;
+  const puzzleRushBest =
+    typeof row.puzzle_rush_best === 'number' && Number.isFinite(row.puzzle_rush_best)
+      ? Math.max(0, Math.round(row.puzzle_rush_best))
+      : 0;
+  const currentStreak =
+    typeof row.current_streak === 'number' && Number.isFinite(row.current_streak)
+      ? Math.max(0, Math.round(row.current_streak))
+      : 0;
+  const lastActiveDate = row.last_active_date ? String(row.last_active_date).slice(0, 10) : null;
+  let badges = [];
+  if (Array.isArray(row.badges)) {
+    badges = Array.from(new Set(row.badges.map((b) => String(b || '').trim()).filter(Boolean)));
+  } else if (typeof row.badges === 'string') {
+    try {
+      const parsed = JSON.parse(row.badges);
+      if (Array.isArray(parsed)) {
+        badges = Array.from(new Set(parsed.map((b) => String(b || '').trim()).filter(Boolean)));
+      }
+    } catch {
+      badges = [];
+    }
+  }
 
   return {
     id: row.id || null,
@@ -195,6 +352,11 @@ export function normalizeProfileRow(row, fallbackUsername = 'Player') {
     wins,
     losses,
     draws,
+    puzzle_rating: puzzleRating,
+    puzzle_rush_best: puzzleRushBest,
+    current_streak: currentStreak,
+    last_active_date: lastActiveDate,
+    badges,
     _rawKeys: Object.keys(row)
   };
 }
@@ -1071,8 +1233,26 @@ export class RankedMultiplayerManager {
       )
       .on('broadcast', { event: 'ranked_event' }, ({ payload }) => {
         if (!payload || !this.activeMatch || payload.matchId !== this.activeMatch.id) return;
+        if (payload.type === 'REMATCH_CREATED' && payload.matchRow) {
+          this._activateMatchedGame(payload.matchRow).catch((err) => {
+            console.warn('Rematch activation warning:', err);
+          });
+          return;
+        }
         if (typeof this.onMatchUpdate === 'function') {
           this.onMatchUpdate(this.activeMatch, payload);
+        }
+      })
+      .on('broadcast', { event: 'rematch_offer' }, ({ payload }) => {
+        if (!payload || !this.activeMatch || payload.matchId !== this.activeMatch.id) return;
+        if (typeof this.onMatchUpdate === 'function') {
+          this.onMatchUpdate(this.activeMatch, { ...payload, type: 'REMATCH_OFFER' });
+        }
+      })
+      .on('broadcast', { event: 'match_chat' }, ({ payload }) => {
+        if (!payload || !this.activeMatch || payload.matchId !== this.activeMatch.id) return;
+        if (typeof this.onMatchUpdate === 'function') {
+          this.onMatchUpdate(this.activeMatch, { ...payload, type: 'MATCH_CHAT' });
         }
       })
       .subscribe((status) => {
@@ -1115,12 +1295,12 @@ export class RankedMultiplayerManager {
     this.activeMatch = null;
   }
 
-  _sendBroadcast(eventPayload) {
+  _sendBroadcast(eventPayload, eventName = 'ranked_event') {
     if (!this.matchChannel || !this.matchChannelReady || !this.activeMatch) return;
     try {
       this.matchChannel.send({
         type: 'broadcast',
-        event: 'ranked_event',
+        event: eventName,
         payload: {
           ...eventPayload,
           matchId: this.activeMatch.id
@@ -1128,6 +1308,255 @@ export class RankedMultiplayerManager {
       });
     } catch {
       // Non-fatal; Postgres UPDATE Realtime still delivers
+    }
+  }
+
+  /**
+   * Sends an ephemeral in-game quick reaction or short chat message (max 120 chars)
+   * over Supabase Realtime Broadcast — zero database writes!
+   */
+  sendChatMessage({ text, isQuick = false }) {
+    if (!this.activeMatch || !this.user) return null;
+    const clean = String(text || '').trim().slice(0, 120);
+    if (!clean) return null;
+    const payload = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: this.user.id,
+      senderName: this.profile?.username || 'Player',
+      text: clean,
+      isQuick: Boolean(isQuick),
+      ts: Date.now()
+    };
+    this._sendBroadcast(payload, 'match_chat');
+    return payload;
+  }
+
+  /**
+   * Sends a rematch offer over Supabase Realtime Broadcast on the current match channel.
+   */
+  sendRematchOffer() {
+    if (!this.activeMatch || !this.user) return false;
+    this._sendBroadcast(
+      {
+        type: 'REMATCH_OFFER',
+        fromUserId: this.user.id,
+        fromUsername: this.profile?.username || 'Opponent'
+      },
+      'rematch_offer'
+    );
+    return true;
+  }
+
+  /**
+   * Declines an incoming rematch offer over Supabase Realtime Broadcast.
+   */
+  declineRematchOffer() {
+    if (!this.activeMatch || !this.user) return false;
+    this._sendBroadcast({
+      type: 'REMATCH_DECLINE',
+      fromUserId: this.user.id
+    });
+    return true;
+  }
+
+  /**
+   * Accepts an incoming rematch offer: creates a new `public.matches` row with swapped colors
+   * (`white_id` <-> `black_id`), broadcasts `REMATCH_CREATED` to the opponent on the old channel,
+   * then cleanly transitions both players onto the new match channel.
+   */
+  async acceptRematchAndCreateMatch() {
+    if (!this.client || !this.activeMatch || !this.user) return null;
+    const prev = this.activeMatch;
+    const category = prev.category || inferCategoryFromTimeControl(prev.time_control);
+    const tcParsed = parseSecondsAndIncrement(prev.time_control);
+    const seconds = typeof prev.initial_seconds === 'number' ? prev.initial_seconds : tcParsed.seconds;
+    const increment =
+      typeof prev.increment_seconds === 'number' ? prev.increment_seconds : tcParsed.increment;
+
+    // Swap colors!
+    const newWhiteId = prev.black_id;
+    const newBlackId = prev.white_id;
+    const newWhiteUsername = prev.black_username || 'White';
+    const newBlackUsername = prev.white_username || 'Black';
+
+    // Pull latest ratings from profiles when available
+    let newWhiteElo = prev.black_elo || DEFAULT_STARTING_ELO;
+    let newBlackElo = prev.white_elo || DEFAULT_STARTING_ELO;
+    try {
+      const [wp, bp] = await Promise.all([
+        this.fetchProfileById(newWhiteId),
+        this.fetchProfileById(newBlackId)
+      ]);
+      if (wp) newWhiteElo = getProfileEloForCategory(wp, category);
+      if (bp) newBlackElo = getProfileEloForCategory(bp, category);
+    } catch {
+      // Keep previous ELOs if profile lookup fails
+    }
+
+    const clockMs = seconds * 1000;
+    const newMatchPayload = {
+      white_id: newWhiteId,
+      black_id: newBlackId,
+      white_username: newWhiteUsername,
+      black_username: newBlackUsername,
+      white_elo: newWhiteElo,
+      black_elo: newBlackElo,
+      time_control: prev.time_control,
+      category,
+      initial_seconds: seconds,
+      increment_seconds: increment,
+      fen: INITIAL_FEN,
+      moves: [],
+      last_move: null,
+      turn: 'w',
+      white_time_ms: clockMs,
+      black_time_ms: clockMs,
+      draw_offer_by: null,
+      status: 'active',
+      winner: null,
+      result_reason: null,
+      elo_delta: null
+    };
+
+    let ins = await this.client.from('matches').insert(newMatchPayload).select('*').single();
+    if (ins.error && isMissingColumnError(ins.error)) {
+      ins = await this.client
+        .from('matches')
+        .insert({
+          white_id: newWhiteId,
+          black_id: newBlackId,
+          white_elo: newWhiteElo,
+          black_elo: newBlackElo,
+          time_control: prev.time_control,
+          fen: INITIAL_FEN,
+          moves: [],
+          white_time_ms: clockMs,
+          black_time_ms: clockMs,
+          status: 'active'
+        })
+        .select('*')
+        .single();
+    }
+
+    if (ins.error || !ins.data) {
+      throw new Error(ins.error?.message || 'Could not create rematch.');
+    }
+
+    // Notify opponent on the old match channel BEFORE leaving it!
+    this._sendBroadcast({
+      type: 'REMATCH_CREATED',
+      matchRow: ins.data
+    });
+
+    // Brief tick so broadcast flushes before channel teardown
+    await new Promise((r) => setTimeout(r, 80));
+    await this._activateMatchedGame(ins.data);
+    return ins.data;
+  }
+
+  /**
+   * Fetches the last N completed ranked matches for any player (for Profile Match History + ELO Chart).
+   */
+  async fetchPlayerMatchHistory(userId, limit = 15) {
+    if (!userId) return [];
+    await this.init();
+    if (!this.client) return [];
+
+    const { data, error } = await this.client
+      .from('matches')
+      .select('*')
+      .eq('status', 'completed')
+      .or(`white_id.eq.${userId},black_id.eq.${userId}`)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (error || !Array.isArray(data)) {
+      return [];
+    }
+
+    return data.map((row) => {
+      const isWhite = row.white_id === userId;
+      const myColor = isWhite ? 'w' : 'b';
+      const myEloBefore = Number(isWhite ? row.white_elo : row.black_elo) || DEFAULT_STARTING_ELO;
+      const opponentElo = Number(isWhite ? row.black_elo : row.white_elo) || DEFAULT_STARTING_ELO;
+      const opponentId = isWhite ? row.black_id : row.white_id;
+      const opponentUsername = isWhite
+        ? row.black_username || 'Opponent'
+        : row.white_username || 'Opponent';
+
+      let outcome = 'draw';
+      if (row.winner === myColor) outcome = 'win';
+      else if (row.winner === 'w' || row.winner === 'b') outcome = 'loss';
+
+      let eloDelta = 0;
+      if (isWhite && typeof row.white_elo_delta === 'number') {
+        eloDelta = Math.round(row.white_elo_delta);
+      } else if (!isWhite && typeof row.black_elo_delta === 'number') {
+        eloDelta = Math.round(row.black_elo_delta);
+      } else if (typeof row.elo_delta === 'number') {
+        // Fallback: elo_delta stores White's signed delta or magnitude
+        const calc = calculateEloChange(
+          Number(row.white_elo) || 1000,
+          Number(row.black_elo) || 1000,
+          row.winner || 'draw'
+        );
+        eloDelta = isWhite ? calc.whiteDelta : calc.blackDelta;
+      } else {
+        const calc = calculateEloChange(
+          Number(row.white_elo) || 1000,
+          Number(row.black_elo) || 1000,
+          row.winner || 'draw'
+        );
+        eloDelta = isWhite ? calc.whiteDelta : calc.blackDelta;
+      }
+
+      const rawAcc = isWhite ? row.white_accuracy : row.black_accuracy;
+      const myAccuracy =
+        rawAcc !== null && rawAcc !== undefined && Number.isFinite(Number(rawAcc))
+          ? Number(Number(rawAcc).toFixed(1))
+          : null;
+
+      return {
+        id: row.id,
+        createdAt: row.created_at || null,
+        timeControl: row.time_control || '10+0',
+        category: row.category || inferCategoryFromTimeControl(row.time_control),
+        myColor,
+        whiteUsername: row.white_username || 'White',
+        blackUsername: row.black_username || 'Black',
+        opponentId,
+        opponentUsername,
+        opponentElo,
+        myEloBefore,
+        eloDelta,
+        myEloAfter: Math.max(100, myEloBefore + eloDelta),
+        outcome,
+        reason: row.result_reason || '',
+        openingEco: row.eco_code || '',
+        openingName: row.opening_name || '',
+        myAccuracy,
+        pgn: buildPgnFromMatchRow(row),
+        moves: Array.isArray(row.moves) ? row.moves : []
+      };
+    });
+  }
+
+  /**
+   * Saves Stockfish Post-Game Analysis accuracies onto a completed `matches` row (non-fatal).
+   */
+  async saveMatchAccuracy(matchId, { whiteAccuracy = null, blackAccuracy = null } = {}) {
+    if (!this.client || !matchId) return;
+    if (whiteAccuracy === null && blackAccuracy === null) return;
+    try {
+      await this.client
+        .from('matches')
+        .update({
+          white_accuracy: whiteAccuracy !== null ? Number(Number(whiteAccuracy).toFixed(1)) : null,
+          black_accuracy: blackAccuracy !== null ? Number(Number(blackAccuracy).toFixed(1)) : null
+        })
+        .eq('id', matchId);
+    } catch {
+      // Ignore if accuracy columns are not yet migrated
     }
   }
 
@@ -1214,6 +1643,9 @@ export class RankedMultiplayerManager {
     finalFen = null,
     whiteTimeMs = null,
     blackTimeMs = null,
+    ecoCode = null,
+    openingName = null,
+    pgn = null,
     isRemoteTrigger = false
   }) {
     if (!this.activeMatch || !this.user) return null;
@@ -1268,6 +1700,31 @@ export class RankedMultiplayerManager {
         p_black_time_ms: blackTimeMs
       });
 
+      if (!rpcRes.error && !isRemoteTrigger) {
+        // Persist matched ECO opening, PGN & signed deltas on the completed match row (non-fatal)
+        const extraPatch = {
+          white_elo_delta: calc.whiteDelta,
+          black_elo_delta: calc.blackDelta
+        };
+        if (ecoCode) extraPatch.eco_code = ecoCode;
+        if (openingName) extraPatch.opening_name = openingName;
+        if (pgn) extraPatch.pgn = pgn;
+        try {
+          const exRes = await this.client.from('matches').update(extraPatch).eq('id', matchId);
+          if (exRes.error && isMissingColumnError(exRes.error)) {
+            for (const [k, v] of Object.entries(extraPatch)) {
+              await this.client
+                .from('matches')
+                .update({ [k]: v })
+                .eq('id', matchId)
+                .then(() => {}, () => {});
+            }
+          }
+        } catch {
+          // Ignore optional column update errors
+        }
+      }
+
       if (rpcRes.error) {
         // Strategy 2: Pure client-side fallback if RPC was not created in SQL Editor
         if (!isRemoteTrigger) {
@@ -1278,6 +1735,11 @@ export class RankedMultiplayerManager {
               winner: normalizedWinner,
               result_reason: reason,
               elo_delta: calc.whiteDelta,
+              white_elo_delta: calc.whiteDelta,
+              black_elo_delta: calc.blackDelta,
+              eco_code: ecoCode || null,
+              opening_name: openingName || null,
+              pgn: pgn || null,
               fen: finalFen || match.fen,
               white_time_ms: whiteTimeMs ?? match.white_time_ms,
               black_time_ms: blackTimeMs ?? match.black_time_ms,
@@ -1332,8 +1794,183 @@ export class RankedMultiplayerManager {
       }
 
       await this.refreshProfile();
+
+      // Update daily streak and evaluate ELO / Giant Slayer badges after every ranked match
+      const oppEloBefore = myColor === 'w' ? calc.blackEloBefore : calc.whiteEloBefore;
+      const didWinMatch = normalizedWinner === myColor;
+      const earnedBadges = [];
+      const prof = this.profile;
+      const maxElo = prof
+        ? Math.max(prof.elo_bullet || 0, prof.elo_blitz || 0, prof.elo_rapid || 0, myEloAfter)
+        : myEloAfter;
+      if (maxElo >= 1000) earnedBadges.push('elo_1000');
+      if (maxElo >= 1500) earnedBadges.push('elo_1500');
+      if (didWinMatch && oppEloBefore - myEloBefore >= 200) {
+        earnedBadges.push('giant_slayer');
+      }
+
+      await this.recordDailyActivity();
+      if (earnedBadges.length > 0) {
+        const newlyUnlocked = await this.unlockBadges(earnedBadges);
+        mySummary.newlyUnlockedBadges = newlyUnlocked;
+      }
     }
 
     return mySummary;
+  }
+
+  /**
+   * Safely patches `public.profiles` for the logged-in user, falling back per-key if
+   * some newer optional columns (e.g. puzzle_rating / badges) haven't been migrated yet.
+   */
+  async _safePatchProfile(patch) {
+    if (!this.client || !this.user || !patch || Object.keys(patch).length === 0) return false;
+    const res = await this.client.from('profiles').update(patch).eq('id', this.user.id);
+    if (!res.error) return true;
+    if (!isMissingColumnError(res.error)) return false;
+
+    let anySaved = false;
+    for (const [key, value] of Object.entries(patch)) {
+      const single = await this.client
+        .from('profiles')
+        .update({ [key]: value })
+        .eq('id', this.user.id);
+      if (!single.error) anySaved = true;
+    }
+    return anySaved;
+  }
+
+  /**
+   * Updates `current_streak` and `last_active_date` in Supabase `public.profiles`
+   * whenever a logged-in user completes a match or solves a puzzle.
+   */
+  async recordDailyActivity(todayUtcStr = getUtcDateString()) {
+    if (!this.user || !this.isVerified) return null;
+    if (!this.profile) {
+      await this.ensureAndFetchProfile(this.user);
+    }
+    if (!this.profile) return null;
+
+    const next = computeNextDailyStreak(
+      this.profile.current_streak,
+      this.profile.last_active_date,
+      todayUtcStr
+    );
+    this.profile.current_streak = next.current_streak;
+    this.profile.last_active_date = next.last_active_date;
+
+    if (next.changed) {
+      await this._safePatchProfile({
+        current_streak: next.current_streak,
+        last_active_date: next.last_active_date
+      });
+      this._emitAuth();
+    }
+    return next;
+  }
+
+  /**
+   * Unlocks one or more achievement badges in `profiles.badges` (idempotent) and
+   * returns the array of newly unlocked badge IDs.
+   */
+  async unlockBadges(badgeIds = []) {
+    if (!Array.isArray(badgeIds) || badgeIds.length === 0) return [];
+    if (!this.user || !this.isVerified) return [];
+    if (!this.profile) {
+      await this.ensureAndFetchProfile(this.user);
+    }
+    if (!this.profile) return [];
+
+    const existing = new Set(Array.isArray(this.profile.badges) ? this.profile.badges : []);
+    const newlyUnlocked = [];
+    for (const id of badgeIds) {
+      const clean = String(id || '').trim();
+      if (clean && !existing.has(clean)) {
+        existing.add(clean);
+        newlyUnlocked.push(clean);
+      }
+    }
+    if (newlyUnlocked.length === 0) return [];
+
+    const merged = Array.from(existing);
+    this.profile.badges = merged;
+    await this._safePatchProfile({ badges: merged });
+    this._emitAuth();
+    return newlyUnlocked;
+  }
+
+  /**
+   * Persists Daily Puzzle rating changes and/or Puzzle Rush high scores to `public.profiles`,
+   * updates daily streak, and automatically unlocks `puzzle_streak_10` when score >= 10.
+   */
+  async updatePuzzleStats({
+    newPuzzleRating = null,
+    puzzleRushScore = null,
+    markDailyActive = true,
+    todayUtcStr = getUtcDateString()
+  } = {}) {
+    if (!this.user || !this.isVerified) {
+      return { saved: false, newlyUnlockedBadges: [] };
+    }
+    if (!this.profile) {
+      await this.ensureAndFetchProfile(this.user);
+    }
+    if (!this.profile) {
+      return { saved: false, newlyUnlockedBadges: [] };
+    }
+
+    const patch = {};
+    if (typeof newPuzzleRating === 'number' && Number.isFinite(newPuzzleRating)) {
+      const clamped = Math.max(400, Math.round(newPuzzleRating));
+      this.profile.puzzle_rating = clamped;
+      patch.puzzle_rating = clamped;
+    }
+
+    if (typeof puzzleRushScore === 'number' && Number.isFinite(puzzleRushScore)) {
+      const score = Math.max(0, Math.round(puzzleRushScore));
+      const best = Math.max(this.profile.puzzle_rush_best || 0, score);
+      if (best !== this.profile.puzzle_rush_best) {
+        this.profile.puzzle_rush_best = best;
+        patch.puzzle_rush_best = best;
+      }
+    }
+
+    if (markDailyActive) {
+      const nextStreak = computeNextDailyStreak(
+        this.profile.current_streak,
+        this.profile.last_active_date,
+        todayUtcStr
+      );
+      this.profile.current_streak = nextStreak.current_streak;
+      this.profile.last_active_date = nextStreak.last_active_date;
+      if (nextStreak.changed) {
+        patch.current_streak = nextStreak.current_streak;
+        patch.last_active_date = nextStreak.last_active_date;
+      }
+    }
+
+    const newlyUnlockedBadges = [];
+    if (typeof puzzleRushScore === 'number' && puzzleRushScore >= 10) {
+      const existing = new Set(Array.isArray(this.profile.badges) ? this.profile.badges : []);
+      if (!existing.has('puzzle_streak_10')) {
+        existing.add('puzzle_streak_10');
+        newlyUnlockedBadges.push('puzzle_streak_10');
+        this.profile.badges = Array.from(existing);
+        patch.badges = this.profile.badges;
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await this._safePatchProfile(patch);
+      this._emitAuth();
+    }
+
+    return {
+      saved: true,
+      puzzleRating: this.profile.puzzle_rating,
+      puzzleRushBest: this.profile.puzzle_rush_best,
+      currentStreak: this.profile.current_streak,
+      newlyUnlockedBadges
+    };
   }
 }
