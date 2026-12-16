@@ -298,7 +298,8 @@ button:disabled {
   position: relative;
   z-index: 100;
   height: 58px;
-  padding: 0 24px;
+  padding: 0 18px;
+  gap: 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -311,7 +312,8 @@ button:disabled {
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .brand-logo {
@@ -334,10 +336,11 @@ button:disabled {
 }
 
 .brand-copy h1 {
-  font-size: 1.02rem;
+  font-size: 1rem;
   font-weight: 800;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   line-height: 1.1;
+  white-space: nowrap;
 }
 
 .brand-copy h1 span {
@@ -346,38 +349,41 @@ button:disabled {
 }
 
 .brand-copy p {
-  font-size: 0.71rem;
+  font-size: 0.69rem;
   color: var(--text-muted);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
-/* Segmented Top Header Mode Tabs (Play vs Stockfish | Play with Friend) */
+/* Segmented Top Header Mode Tabs (Play vs Stockfish | Ranked | Friend | Puzzles) */
 .topbar-mode-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
   border-radius: 9px;
   background: var(--bg-charcoal);
   border: 1px solid var(--border-strong);
+  flex-shrink: 0;
 }
 
 .topbar-mode-tab {
   position: relative;
   height: 32px;
-  padding: 0 13px;
+  padding: 0 11px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  font-size: 0.78rem;
+  gap: 6px;
+  font-size: 0.76rem;
   font-weight: 700;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -410,15 +416,17 @@ button:disabled {
 .status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 11px;
+  gap: 6px;
+  padding: 5px 10px;
   border-radius: 999px;
-  font-size: 0.75rem;
+  font-size: 0.73rem;
   font-weight: 600;
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  margin-right: 4px;
+  margin-right: 2px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -440,15 +448,17 @@ button:disabled {
 .icon-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 34px;
-  padding: 0 11px;
+  padding: 0 10px;
   border-radius: var(--radius-sm);
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.15s ease;
 }
 
@@ -612,12 +622,14 @@ button:disabled {
 
 .btn-primary-sm {
   height: 34px;
-  padding: 0 14px;
+  padding: 0 12px;
   border-radius: var(--radius-sm);
   background: linear-gradient(135deg, var(--purple-600), var(--purple-500));
   color: var(--accent-on-primary);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
   box-shadow: 0 2px 12px var(--purple-glow);
   transition: transform 0.12s ease, box-shadow 0.15s ease;
 }
@@ -2412,7 +2424,7 @@ body[data-theme='carbon'] .avatar-ai {
 
 .leaderboard-table-head {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 48px 66px;
+  grid-template-columns: 32px minmax(0, 1fr) 44px minmax(64px, max-content);
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
@@ -2446,7 +2458,7 @@ body[data-theme='carbon'] .avatar-ai {
 
 .leaderboard-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 48px 66px;
+  grid-template-columns: 32px minmax(0, 1fr) 44px minmax(64px, max-content);
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
@@ -3788,7 +3800,7 @@ body[data-theme='crimson'] .premove-banner button:hover {
     flex: 0 0 100%;
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .topbar-mode-tab {
@@ -3841,8 +3853,8 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .brand-logo {
-    width: 30px;
-    height: 30px;
+    width: 28px;
+    height: 28px;
   }
 
   .brand-copy {
@@ -3850,11 +3862,15 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .brand-copy h1 {
-    font-size: 0.82rem;
+    font-size: 0.84rem;
     letter-spacing: 0.03em;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .brand-copy h1 span {
+    display: none;
   }
 
   .brand-copy p,
@@ -3863,7 +3879,7 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .topbar-actions {
-    gap: 5px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
@@ -3879,26 +3895,26 @@ body[data-theme='crimson'] .premove-banner button:hover {
 
   /* Ergonomic touch targets without causing 375px topbar or board-modal overflow */
   .topbar .icon-btn {
-    width: 35px;
-    min-width: 35px;
-    min-height: 35px;
+    width: 32px;
+    min-width: 32px;
+    min-height: 34px;
     padding: 0;
     justify-content: center;
   }
 
   .topbar .btn-primary-sm {
-    min-height: 35px;
+    min-height: 34px;
     min-width: 0;
-    padding: 0 9px;
+    padding: 0 8px;
     font-size: 0.72rem;
     white-space: nowrap;
   }
 
   .account-auth-btn {
-    min-height: 35px;
-    height: 35px;
-    padding: 0 8px;
-    font-size: 0.72rem;
+    min-height: 34px;
+    height: 34px;
+    padding: 0 7px;
+    font-size: 0.71rem;
     gap: 4px;
   }
 
@@ -4110,7 +4126,7 @@ body[data-theme='crimson'] .premove-banner button:hover {
   }
 
   .eval-bar-container {
-    width: 18px;
+    width: 22px;
     border-radius: 0;
     border: none;
     border-right: 1px solid var(--border-strong);
@@ -4120,6 +4136,20 @@ body[data-theme='crimson'] .premove-banner button:hover {
   .eval-score {
     font-size: 0.52rem;
     letter-spacing: -0.05em;
+  }
+
+  .coord-label {
+    font-size: 0.56rem;
+  }
+
+  .coord-rank {
+    top: 2px;
+    left: 2px;
+  }
+
+  .coord-file {
+    bottom: 2px;
+    right: 2px;
   }
 
   .board-frame {
@@ -4654,6 +4684,42 @@ body[data-theme='crimson'] .premove-banner button:hover {
     justify-content: center;
     padding: 6px 6px;
     font-size: 0.74rem;
+  }
+}
+
+@media (max-width: 385px) {
+  .topbar {
+    padding: 7px 8px;
+    gap: 4px;
+  }
+
+  .brand {
+    gap: 5px;
+  }
+
+  .brand-logo {
+    width: 26px;
+    height: 26px;
+  }
+
+  .brand-copy h1 {
+    font-size: 0.77rem;
+    letter-spacing: 0.01em;
+  }
+
+  .topbar .icon-btn {
+    width: 30px;
+    min-width: 30px;
+  }
+
+  .account-auth-btn {
+    padding: 0 6px;
+    font-size: 0.69rem;
+  }
+
+  .topbar .btn-primary-sm {
+    padding: 0 7px;
+    font-size: 0.7rem;
   }
 }
 

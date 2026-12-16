@@ -644,7 +644,9 @@ export class RankedMultiplayerManager {
   }
 
   async fetchProfileById(userId) {
-    if (!this.client || !userId) return null;
+    if (!userId) return null;
+    await this.init();
+    if (!this.client) return null;
     const { data } = await this.client
       .from('profiles')
       .select('*')
@@ -1099,16 +1101,20 @@ export class RankedMultiplayerManager {
     // Lightweight 2.5s fallback poll in case Realtime WebSocket is delayed by network/firewall
     this.queuePollTimerId = setInterval(async () => {
       if (!this.searching || !this.client || !this.user) return;
-      const { data: rows } = await this.client
-        .from('matches')
-        .select('*')
-        .eq('status', 'active')
-        .gte('created_at', searchJoinedIso)
-        .or(`white_id.eq.${myId},black_id.eq.${myId}`)
-        .order('created_at', { ascending: false })
-        .limit(1);
-      if (Array.isArray(rows) && rows.length > 0) {
-        handleIncomingMatchRow(rows[0]);
+      try {
+        const { data: rows } = await this.client
+          .from('matches')
+          .select('*')
+          .eq('status', 'active')
+          .gte('created_at', searchJoinedIso)
+          .or(`white_id.eq.${myId},black_id.eq.${myId}`)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (Array.isArray(rows) && rows.length > 0) {
+          handleIncomingMatchRow(rows[0]);
+        }
+      } catch (_) {
+        // Ignore transient offline poll errors
       }
     }, 2500);
 

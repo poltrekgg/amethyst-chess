@@ -2201,12 +2201,14 @@ async function openPlayerProfileModal(userId, initialProfile = null) {
   const targetId = userId || state.authUser?.id || initialProfile?.id || null;
   const seedProfile = initialProfile || (isOwn ? state.authProfile : null);
 
+  const canFetchHistory = Boolean(state.authVerified);
   state.profileView = {
     userId: targetId,
     profile: seedProfile,
     isOwn,
     history: [],
-    loadingHistory: Boolean(targetId && ranked)
+    loadingHistory: Boolean(targetId && ranked && canFetchHistory),
+    requiresAuthForHistory: !canFetchHistory
   };
 
   renderProfileModal();
@@ -2217,7 +2219,7 @@ async function openPlayerProfileModal(userId, initialProfile = null) {
   try {
     const [freshProf, history] = await Promise.all([
       isOwn ? ranked.refreshProfile() : ranked.fetchProfileById(targetId),
-      ranked.fetchPlayerMatchHistory(targetId, 15)
+      canFetchHistory ? ranked.fetchPlayerMatchHistory(targetId, 15) : Promise.resolve([])
     ]);
     if (state.profileView.userId !== targetId) return;
     if (freshProf) {
@@ -2304,7 +2306,11 @@ function renderProfileModal() {
   }
 
   renderProfileEloChart(view?.history || [], prof);
-  renderProfileMatchHistory(view?.history || [], Boolean(view?.loadingHistory));
+  renderProfileMatchHistory(
+    view?.history || [],
+    Boolean(view?.loadingHistory),
+    Boolean(view?.requiresAuthForHistory)
+  );
 }
 
 function renderProfileEloChart(historyDesc, profile) {
@@ -2377,7 +2383,7 @@ function renderProfileEloChart(historyDesc, profile) {
   }
 }
 
-function renderProfileMatchHistory(historyDesc, loading) {
+function renderProfileMatchHistory(historyDesc, loading, requiresAuth = false) {
   if (!dom.profileMatchHistoryList || !dom.profileHistoryStatus) return;
   dom.profileMatchHistoryList.innerHTML = '';
 
@@ -2389,6 +2395,12 @@ function renderProfileMatchHistory(historyDesc, loading) {
 
   if (loading) {
     dom.profileHistoryStatus.textContent = 'Loading recent matches...';
+    dom.profileHistoryStatus.classList.remove('hidden');
+    return;
+  }
+
+  if (requiresAuth && (!historyDesc || historyDesc.length === 0)) {
+    dom.profileHistoryStatus.textContent = 'Sign in to view full match history & ELO progression.';
     dom.profileHistoryStatus.classList.remove('hidden');
     return;
   }
@@ -5927,7 +5939,9 @@ function renderEvalBar() {
   let label = '0.0';
   let whiteAdvantage = true;
 
-  if (state.activeTab === 'analysis' && state.analysisResult) {
+  if (state.isPuzzleMode) {
+    showActive = false;
+  } else if (state.activeTab === 'analysis' && state.analysisResult) {
     showActive = true;
     const ev = state.analysisResult.positionEvals[state.viewPly];
     if (ev) {
@@ -5999,6 +6013,22 @@ function renderPlayerCards() {
             badge: 'Paris 1858',
             subtle: true
           };
+    }
+
+    if (state.historyReviewMatchMeta) {
+      const sideName =
+        color === 'w'
+          ? state.historyReviewMatchMeta.whiteName || 'White'
+          : state.historyReviewMatchMeta.blackName || 'Black';
+      const isMe = color === state.playerColor;
+      return {
+        avatar: getAvatarInitialsForName(sideName),
+        avatarClass: isMe ? 'avatar-human' : 'avatar-friend',
+        isAi: false,
+        name: sideName,
+        badge: color === 'w' ? 'White • Match Review' : 'Black • Match Review',
+        subtle: !isMe
+      };
     }
 
     const isOpponent = color !== state.playerColor;
@@ -6177,10 +6207,48 @@ function renderCapturedRow(container, { capturedPieces, diff }) {
   }
 }
 
+function formatRushClockMs(ms) {
+  const totalSec = Math.ceil(Math.max(0, Number(ms) || 0) / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function formatPuzzleThemeTag(th) {
+  return String(th || '')
+    .replace(/([A-Z])/g, ' $1')
+    .replace(/^./, (c) => c.toUpperCase())
+    .trim();
+}
+
 function renderClocks() {
   const topColor = state.orientation === 'w' ? 'b' : 'w';
   const bottomColor = state.orientation === 'w' ? 'w' : 'b';
   const activeTurn = state.chess.turn();
+
+  if (state.isPuzzleMode) {
+    const p = state.puzzle;
+    const updatePuzzleClockEl = (el, color) => {
+      const isPlayerSide = color === state.playerColor;
+      if (p.subMode === 'rush') {
+        if (isPlayerSide) {
+          el.textContent = formatRushClockMs(p.rushRemainingMs);
+          const isLow = p.rushActive && p.rushRemainingMs < 30000;
+          el.classList.toggle('clock-active', Boolean(p.rushActive) && !isLow);
+          el.classList.toggle('clock-low', isLow);
+        } else {
+          el.textContent = `⚡ ${p.rushScore}`;
+          el.classList.remove('clock-active', 'clock-low');
+        }
+      } else {
+        el.textContent = '∞';
+        el.classList.remove('clock-active', 'clock-low');
+      }
+    };
+    updatePuzzleClockEl(dom.clockTop, topColor);
+    updatePuzzleClockEl(dom.clockBottom, bottomColor);
+    return;
+  }
 
   const updateClockEl = (el, color) => {
     const ms = state.clocksMs[color];
@@ -6229,6 +6297,23 @@ async function loadOfflineEcoOpenings() {
 
 function renderOpeningBanner() {
   if (!dom.openingExplorerBanner || !dom.openingEcoCode || !dom.openingEcoName) return;
+  if (state.isPuzzleMode) {
+    const puz = state.puzzle.activePuzzle;
+    dom.openingExplorerBanner.classList.toggle('has-opening', Boolean(puz));
+    dom.openingEcoCode.textContent = state.puzzle.subMode === 'rush' ? 'RUSH' : 'PUZZLE';
+    if (puz) {
+      const themes = Array.isArray(puz.themes) && puz.themes.length
+        ? puz.themes.slice(0, 3).map(formatPuzzleThemeTag).join(' • ')
+        : 'Tactical Tactic';
+      const label = `${themes} (${puz.rating} ELO)`;
+      dom.openingEcoName.textContent = label;
+      dom.openingEcoName.title = `Puzzle #${puz.id} — ${label}`;
+    } else {
+      dom.openingEcoName.textContent = 'Tactical Puzzle Trainer';
+      dom.openingEcoName.title = 'Tactical Puzzle Trainer';
+    }
+    return;
+  }
   const opening = getOpeningForPly(state.viewPly);
   if (opening && opening.name) {
     dom.openingExplorerBanner.classList.add('has-opening');
@@ -7308,14 +7393,11 @@ function bindUiControls() {
       }
     }
 
-    const activeEl = document.activeElement;
-    const tag = activeEl?.tagName;
-    if (
-      tag === 'INPUT' ||
-      tag === 'TEXTAREA' ||
-      tag === 'SELECT' ||
-      activeEl?.isContentEditable
-    ) {
+    const isEditableTarget = (el) => {
+      const t = el?.tagName;
+      return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || Boolean(el?.isContentEditable);
+    };
+    if (isEditableTarget(document.activeElement) || isEditableTarget(e.target)) {
       return;
     }
 
@@ -7693,6 +7775,7 @@ function playPuzzleSolution() {
   p.failedOnThisPuzzle = true;
   p.hintSquare = null;
   p.awaitingReplyAnim = true;
+  p.feedback = { type: 'hint', text: 'Playing tactical solution...' };
 
   const playStep = () => {
     puzzleAnimTimerId = null;
@@ -8043,6 +8126,9 @@ function updateRushTimerDisplay() {
   const secs = String(totalSec % 60).padStart(2, '0');
   dom.rushTimerDisplay.textContent = `${mins}:${secs}`;
   dom.rushTimerDisplay.classList.toggle('is-low', state.puzzle.rushActive && totalSec <= 20);
+  if (state.isPuzzleMode && state.puzzle.subMode === 'rush') {
+    renderClocks();
+  }
 }
 
 function renderPuzzlesPanel() {

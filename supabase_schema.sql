@@ -181,10 +181,10 @@ create index if not exists idx_matches_players
 alter table public.matches enable row level security;
 
 drop policy if exists "Matches are viewable by authenticated users" on public.matches;
-create policy "Matches are viewable by authenticated users"
+drop policy if exists "Completed matches are viewable by everyone" on public.matches;
+create policy "Completed matches are viewable by everyone"
   on public.matches for select
-  to authenticated
-  using (true);
+  using (status = 'completed' or auth.uid() = white_id or auth.uid() = black_id);
 
 drop policy if exists "Participants can create a ranked match" on public.matches;
 create policy "Participants can create a ranked match"
